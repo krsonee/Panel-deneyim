@@ -1135,6 +1135,146 @@ def platform_deallocate(domain_id):
     return jsonify({"ok": True})
 
 
+def _parse_domain_ids(raw) -> list[int]:
+    out = []
+    for x in raw or []:
+        try:
+            v = int(x)
+        except (TypeError, ValueError):
+            continue
+        if v > 0 and v not in out:
+            out.append(v)
+    return out
+
+
+@app.post("/api/platform/domains/delete-preview")
+@require_superadmin
+def platform_domain_delete_preview():
+    """Silme onay penceresi için: ne silinecek, ne kalacak, elle silinecek DNS kayıtları.
+    alibaba_lookup=true ise Alibaba'dan salt-okunur sorgu (adresler + DNS değerleri)."""
+    from mail_alibaba_report import get_config
+    from mail_domain_delete import MAX_BULK, alibaba_describe, build_delete_plan, manual_dns_records
+
+    data = request.get_json(silent=True) or {}
+    ids = _parse_domain_ids(data.get("ids"))
+    if not ids:
+        return jsonify({"error": "ids gerekli."}), 400
+    if len(ids) > MAX_BULK:
+        return jsonify({"error": f"Tek seferde en fazla {MAX_BULK} domain."}), 400
+    lookup = bool(data.get("alibaba_lookup"))
+    plans = []
+    with closing(get_db()) as conn:
+        cfg = get_config(conn)
+        for did in ids:
+            plan = build_delete_plan(conn, did)
+            if not plan:
+                plans.append({"domain_id": did, "missing": True})
+                continue
+            ali = alibaba_describe(conn, plan["domain"]) if lookup and cfg["configured"] else None
+            plan["alibaba"] = (
+                {k: v for k, v in ali.items() if k != "desc"} if ali else None
+            )
+            plan["dns_records"] = manual_dns_records(
+                plan["domain"], cfg["region"], (ali or {}).get("desc") if ali and ali.get("ok") else None
+            )
+            plans.append(plan)
+    return jsonify({
+        "plans": plans,
+        "alibaba_configured": bool(cfg["configured"]),
+        "alibaba_region": cfg["region"],
+        "dns_automation": False,
+        "dns_note": "Panelde DNS sağlayıcı (Namecheap/Cloudflare) API entegrasyonu yok — "
+                    "listelenen kayıtları DNS panelinden elle sil. NS kayıtları registrar'da kalır.",
+    })
+
+
+def _delete_one_domain(conn, did: int, *, alibaba: bool) -> tuple[int, dict]:
+    from mail_domain_delete import AlibabaDeleteFailed, DomainDeleteBlocked, delete_domain
+
+    actor = _platform_actor()
+    try:
+        res = delete_domain(conn, did, actor=actor, alibaba=alibaba)
+    except LookupError as exc:
+        return 404, {"domain_id": did, "ok": False, "error": str(exc)}
+    except DomainDeleteBlocked as exc:
+        _platform_audit("domain_delete_blocked", f"id={did} domain={exc.plan.get('domain')} reason={exc}")
+        return 409, {"domain_id": did, "ok": False, "error": str(exc),
+                     "blocking_campaigns": exc.plan.get("blocking_campaigns")}
+    except AlibabaDeleteFailed as exc:
+        _platform_audit("domain_delete_failed", f"id={did} alibaba_error={exc.result.get('error')}")
+        return 502, {"domain_id": did, "ok": False, "error": str(exc), "alibaba": exc.result}
+    except Exception as exc:
+        _platform_audit("domain_delete_failed", f"id={did} error={str(exc)[:300]}")
+        return 500, {"domain_id": did, "ok": False, "error": f"Silinemedi: {exc}"}
+    ali = res.get("alibaba") or {}
+    _platform_audit(
+        "domain_delete",
+        f"id={did} domain={res['domain']} allocations={res['allocations_removed']} "
+        f"warmup={','.join(res['warmup_cohorts']) or '-'} default_cleared={res['default_cleared']} "
+        f"campaigns_detached={res['campaigns_detached']} sends_kept={res['sends_kept']} "
+        f"ivr_detached={res['ivr_rules_detached']} "
+        f"alibaba={'yes' if alibaba else 'no'}"
+        + (f" ali_domain_deleted={ali.get('domain_deleted')} ali_addresses={len(ali.get('addresses_deleted') or [])}"
+           if alibaba else "")
+        + " dns=manual",
+    )
+    return 200, {"ok": True, **res}
+
+
+@app.delete("/api/platform/domains/<int:domain_id>")
+@require_superadmin
+def platform_delete_domain(domain_id):
+    data = request.get_json(silent=True) or {}
+    with closing(get_db()) as conn:
+        row = fetchone(conn, "SELECT domain FROM mail_domains WHERE id = ?", (domain_id,))
+        if not row:
+            return jsonify({"error": "Domain bulunamadı."}), 404
+        confirm = str(data.get("confirm") or "").strip().lower()
+        if confirm != str(row["domain"] or "").strip().lower():
+            return jsonify({"error": "Onay için domain adını aynen yaz."}), 400
+        code, out = _delete_one_domain(conn, domain_id, alibaba=bool(data.get("alibaba")))
+    if not out.get("ok"):
+        return jsonify(out), code
+    return jsonify(out)
+
+
+@app.post("/api/platform/domains/bulk-delete")
+@require_superadmin
+def platform_bulk_delete_domains():
+    """Her domain ayrı işlenir; biri engellenirse diğerleri devam eder."""
+    from mail_domain_delete import MAX_BULK
+
+    data = request.get_json(silent=True) or {}
+    ids = _parse_domain_ids(data.get("ids"))
+    if not ids:
+        return jsonify({"error": "ids gerekli."}), 400
+    if len(ids) > MAX_BULK:
+        return jsonify({"error": f"Tek seferde en fazla {MAX_BULK} domain."}), 400
+    typed = {
+        str(x).strip().lower()
+        for x in (data.get("confirm_domains") or [])
+        if str(x).strip()
+    }
+    results = []
+    with closing(get_db()) as conn:
+        names = {}
+        for did in ids:
+            r = fetchone(conn, "SELECT domain FROM mail_domains WHERE id = ?", (did,))
+            names[did] = str(r["domain"] or "").strip().lower() if r else None
+        expected = {n for n in names.values() if n}
+        if typed != expected:
+            return jsonify({"error": "Onay için seçili domain adlarının hepsini (başka bir şey olmadan) yaz."}), 400
+        for did in ids:
+            if not names.get(did):
+                results.append({"domain_id": did, "ok": False, "error": "Domain bulunamadı."})
+                continue
+            _code, out = _delete_one_domain(conn, did, alibaba=bool(data.get("alibaba")))
+            results.append(out)
+    deleted = sum(1 for r in results if r.get("ok"))
+    _platform_audit("domain_bulk_delete", f"total={len(ids)} deleted={deleted}")
+    return jsonify({"ok": True, "total": len(ids), "deleted": deleted, "results": results})
+
+
 @app.get("/api/platform/warmup-program")
 @require_superadmin
 def platform_warmup_program_get():
@@ -1418,6 +1558,15 @@ def _startup():
                 print(f"✉️  weekly/catchup maintenance: {_wm}")
         except Exception as wm_exc:
             print(f"⚠️  weekly maintenance startup: {wm_exc}")
+        try:
+            from mail_domain_delete import ensure_domain_delete_schema
+            ensure_domain_delete_schema(conn)
+        except Exception as dd_exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            print(f"⚠️  domain delete schema: {dd_exc}")
         conn.commit()
     init_mail_tenant_layer()
     _register_mailing()
