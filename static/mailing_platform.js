@@ -590,6 +590,26 @@
 
   var MM_DOMAINS_PAGE_SIZE = 25;
   window._mmDomainsPage = window._mmDomainsPage || 1;
+  var _mmDomainSel = {};
+
+  function mmSelectedDomainIds() {
+    return Object.keys(_mmDomainSel).filter(function (k) { return _mmDomainSel[k]; }).map(Number);
+  }
+
+  function mmSyncDomainSelUi() {
+    var ids = mmSelectedDomainIds();
+    setText2("mm-domains-sel-count", ids.length);
+    var bulkBtn = document.getElementById("mm-domains-bulk-delete");
+    if (bulkBtn) bulkBtn.disabled = ids.length === 0;
+    var all = document.getElementById("mm-domains-sel-all");
+    if (all) {
+      var boxes = document.querySelectorAll("#mm-domains-table .mm-dom-sel");
+      var n = 0;
+      boxes.forEach(function (b) { if (b.checked) n++; });
+      all.checked = boxes.length > 0 && n === boxes.length;
+      all.indeterminate = n > 0 && n < boxes.length;
+    }
+  }
 
   function domainActions(d) {
     var hasAlloc = (d.allocations || []).length > 0;
@@ -603,6 +623,8 @@
       (isPaused
         ? mmIconBtn("mm-unpause-domain btn-primary", "Pause'u geri al (health sıfırlanır)", "play", 'data-id="' + esc(d.id) + '"')
         : mmIconBtn("mm-warm", "Isınmaya al", "warm", 'data-id="' + esc(d.id) + '"')) +
+      '<button type="button" class="btn btn-sm btn-danger mm-del-domain" data-id="' + esc(d.id) +
+      '" title="Domaini kalıcı sil">Sil</button>' +
       "</td>";
   }
 
@@ -618,7 +640,10 @@
     var smtpTag = d.smtp_password_set
       ? ' <span class="mm-badge mm-badge-ok">SMTP</span>'
       : ' <span class="mm-badge mm-badge-danger">SMTP yok</span>';
+    var checked = _mmDomainSel[String(d.id)] ? " checked" : "";
     return "<tr>" +
+      '<td><input type="checkbox" class="mm-dom-sel" data-id="' + esc(d.id) + '"' + checked +
+      ' aria-label="' + esc(d.domain) + ' seç"></td>' +
       '<td style="max-width:220px;word-break:break-word;">' + esc(d.domain) +
       (d.warmup_cohort === "legacy"
         ? ' <span class="mm-badge mm-badge-info">eski</span>'
@@ -678,14 +703,16 @@
     if (!tbody) return;
     var rows = window._mmDomainsCache || [];
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="empty">Domain yok</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">Domain yok</td></tr>';
       mmRenderDomainsPager(0);
+      mmSyncDomainSelUi();
       return;
     }
     var start = (window._mmDomainsPage - 1) * MM_DOMAINS_PAGE_SIZE;
     var pageRows = rows.slice(start, start + MM_DOMAINS_PAGE_SIZE);
     tbody.innerHTML = pageRows.map(mmDomainRowHtml).join("");
     mmRenderDomainsPager(rows.length);
+    mmSyncDomainSelUi();
   }
 
   function refreshDomains() {
@@ -693,11 +720,14 @@
       var tbody = document.getElementById("mm-domains-table");
       if (!tbody) return;
       if (!res.ok) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">Yüklenemedi</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">Yüklenemedi</td></tr>';
         return;
       }
       var rows = res.data.domains || [];
       window._mmDomainsCache = rows;
+      var live = {};
+      rows.forEach(function (d) { live[String(d.id)] = true; });
+      Object.keys(_mmDomainSel).forEach(function (k) { if (!live[k]) delete _mmDomainSel[k]; });
       mmRenderDomainsStats(rows);
       mmRenderDomainsTable();
       if (!rows.length) {
@@ -1411,6 +1441,179 @@
     });
   }
 
+  var _domDel = { ids: [], plans: [], busy: false };
+
+  function mmDomDelExpected() {
+    return _domDel.plans.filter(function (p) { return !p.missing; })
+      .map(function (p) { return String(p.domain || "").toLowerCase(); });
+  }
+
+  function mmDomDelTyped() {
+    var raw = (document.getElementById("mm-domain-del-confirm") || {}).value || "";
+    return raw.split(/[\s,;]+/).map(function (s) { return s.trim().toLowerCase(); }).filter(Boolean);
+  }
+
+  function mmDomDelTypedOk() {
+    var exp = mmDomDelExpected().slice().sort();
+    var typed = mmDomDelTyped();
+    var uniq = typed.filter(function (v, i) { return typed.indexOf(v) === i; }).sort();
+    return exp.length > 0 && exp.join("\n") === uniq.join("\n");
+  }
+
+  function mmDomDelSyncBtn() {
+    var btn = document.getElementById("mm-domain-del-confirm-btn");
+    if (btn) btn.disabled = _domDel.busy || _domDel.done || !mmDomDelTypedOk();
+  }
+
+  function mmDomDelPlanHtml(p) {
+    if (p.missing) return '<li>#' + esc(p.domain_id) + ' — bulunamadı (zaten silinmiş olabilir)</li>';
+    var parts = [];
+    if (p.blocking_campaigns && p.blocking_campaigns.length) {
+      parts.push('<span class="mm-badge mm-badge-danger">ENGEL</span> aktif kampanya: ' +
+        p.blocking_campaigns.map(function (c) { return "#" + esc(c.id) + " " + esc(c.name) + " (" + esc(c.status) + ")"; }).join(", ") +
+        " — durdurmadan silinemez");
+    }
+    var alloc = (p.allocations || []).map(function (a) { return esc(a.slug || a.name || ("#" + a.tenant_id)); });
+    parts.push("Tahsis kaldırılacak: " + (alloc.length ? alloc.join(", ") : "—"));
+    parts.push("Isıtma programından çıkarılacak: " + ((p.warmup_cohorts || []).join(", ") || "—"));
+    if (p.is_default_domain) parts.push("Varsayılan domain ayarı temizlenecek");
+    if ((p.ivr_rules || []).length) parts.push("IVR kuralı domainsiz kalacak: " + p.ivr_rules.map(function (r) { return esc(r.name); }).join(", "));
+    parts.push("Kalacak geçmiş: " + esc(fmtCr(p.sends_kept)) + " gönderim, " + esc(p.campaigns_detached) + " kampanya (domain adı saklanır)");
+    if (p.alibaba) {
+      if (p.alibaba.ok) {
+        parts.push("Alibaba (" + esc(p.alibaba.region) + "): domain " + (p.alibaba.domain_found ? "var" : "yok") +
+          ", adresler: " + ((p.alibaba.addresses || []).map(function (a) { return esc(a.account); }).join(", ") || "—"));
+      } else {
+        parts.push('Alibaba okunamadı: ' + esc(p.alibaba.error || ""));
+      }
+    }
+    return "<li style=\"margin-bottom:0.5rem;\"><strong>" + esc(p.domain) + "</strong> <span class=\"muted\">" +
+      esc(p.from_address) + "</span><br>" + parts.join("<br>") + "</li>";
+  }
+
+  function mmDomDelDnsHtml(plans) {
+    return plans.filter(function (p) { return !p.missing; }).map(function (p) {
+      var rows = (p.dns_records || []).map(function (r) {
+        return "<tr><td>" + esc(r.type) + "</td><td style=\"word-break:break-all;\"><code>" + esc(r.host) +
+          "</code></td><td style=\"word-break:break-all;\"><code>" + esc(r.value) + "</code>" +
+          (r.note ? '<br><span class="muted">' + esc(r.note) + "</span>" : "") +
+          (r.source === "typical" ? ' <span class="muted">(tipik değer)</span>' : "") + "</td></tr>";
+      }).join("");
+      return "<p style=\"margin:0.5rem 0 0.25rem;\"><strong>" + esc(p.domain) + "</strong></p>" +
+        '<table style="width:100%;font-size:0.72rem;"><thead><tr><th>Tip</th><th>Host</th><th>Değer</th></tr></thead><tbody>' +
+        rows + "</tbody></table>";
+    }).join("") + '<p class="muted" style="margin-top:0.5rem;">NS kayıtları registrar\'da (Namecheap vb.) — domain tamamen bırakılacaksa orada elle yapılır.</p>';
+  }
+
+  function mmDomDelRender(data) {
+    _domDel.plans = data.plans || [];
+    var body = document.getElementById("mm-domain-del-body");
+    if (body) body.innerHTML = '<ul style="margin:0;padding-left:1.1rem;">' + _domDel.plans.map(mmDomDelPlanHtml).join("") + "</ul>";
+    var dns = document.getElementById("mm-domain-del-dns-list");
+    if (dns) dns.innerHTML = '<p style="margin:0 0 0.35rem;">' + esc(data.dns_note || "") + "</p>" + mmDomDelDnsHtml(_domDel.plans);
+    var ali = document.getElementById("mm-domain-del-alibaba");
+    var aliLabel = document.getElementById("mm-domain-del-alibaba-label");
+    var lookup = document.getElementById("mm-domain-del-lookup");
+    if (ali) {
+      ali.disabled = !data.alibaba_configured;
+      if (!data.alibaba_configured) ali.checked = false;
+    }
+    if (lookup) lookup.disabled = !data.alibaba_configured;
+    if (aliLabel) {
+      aliLabel.textContent = data.alibaba_configured
+        ? "Alibaba DirectMail'den de sil (" + (data.alibaba_region || "") + " — gönderen adres + domain; başarısızsa panelde de silinmez)"
+        : "Alibaba DirectMail'den sil — AccessKey tanımlı değil (Ayarlar → Alibaba rapor)";
+    }
+    mmDomDelSyncBtn();
+  }
+
+  function mmDomDelLoad(lookup) {
+    var body = document.getElementById("mm-domain-del-body");
+    if (body) body.textContent = lookup ? "Alibaba'dan okunuyor…" : "Yükleniyor…";
+    return api("/api/platform/domains/delete-preview", {
+      method: "POST",
+      body: { ids: _domDel.ids, alibaba_lookup: !!lookup }
+    }).then(function (res) {
+      if (!res.ok) {
+        if (body) body.textContent = (res.data && res.data.error) || "Önizleme alınamadı";
+        return;
+      }
+      mmDomDelRender(res.data);
+    });
+  }
+
+  function openDomainDeleteModal(ids) {
+    _domDel = { ids: ids.slice(), plans: [], busy: false };
+    var bulk = ids.length > 1;
+    setText2("mm-domain-del-title", bulk ? (ids.length + " domaini sil") : "Domaini sil");
+    var lbl = document.getElementById("mm-domain-del-confirm-label");
+    if (lbl) lbl.textContent = bulk
+      ? "Onay için seçili domain adlarının hepsini yaz (satır/virgül ile ayır)"
+      : "Onay için domain adını aynen yaz";
+    var inp = document.getElementById("mm-domain-del-confirm");
+    if (inp) { inp.value = ""; inp.rows = bulk ? Math.min(6, ids.length) : 1; }
+    var ali = document.getElementById("mm-domain-del-alibaba");
+    if (ali) ali.checked = false;
+    setText2("mm-domain-del-result", "");
+    var dnsWrap = document.getElementById("mm-domain-del-dns-wrap");
+    if (dnsWrap) dnsWrap.open = false;
+    mmDomDelSyncBtn();
+    openModal("mm-domain-del-modal");
+    mmDomDelLoad(false);
+  }
+
+  function mmDomDelResultHtml(r) {
+    if (!r.ok) return '<li><span class="mm-badge mm-badge-danger">HATA</span> #' + esc(r.domain_id) + " — " + esc(r.error) + "</li>";
+    var ali = r.alibaba;
+    var aliTxt = ali ? (" · Alibaba: domain " + (ali.domain_deleted ? "silindi" : "zaten yoktu") +
+      ", adres: " + ((ali.addresses_deleted || []).join(", ") || "—")) : "";
+    return '<li><span class="mm-badge mm-badge-ok">SİLİNDİ</span> ' + esc(r.domain) +
+      " · " + esc(r.allocations_removed) + " tahsis" + aliTxt + "</li>";
+  }
+
+  function mmDomDelSubmit() {
+    if (_domDel.busy || _domDel.done || !mmDomDelTypedOk()) return;
+    var alibaba = !!(document.getElementById("mm-domain-del-alibaba") || {}).checked;
+    var typed = mmDomDelTyped();
+    var req;
+    if (_domDel.ids.length === 1) {
+      req = apiRetry("/api/platform/domains/" + _domDel.ids[0], {
+        method: "DELETE",
+        body: { confirm: typed[0], alibaba: alibaba }
+      }).then(function (res) {
+        return { ok: true, results: [res.data && res.data.domain_id ? res.data : Object.assign({ domain_id: _domDel.ids[0], ok: false }, res.data)] };
+      });
+    } else {
+      req = apiRetry("/api/platform/domains/bulk-delete", {
+        method: "POST",
+        body: { ids: _domDel.ids, confirm_domains: typed, alibaba: alibaba }
+      }).then(function (res) {
+        if (!res.ok) return { ok: false, error: (res.data && res.data.error) || "Silinemedi" };
+        return { ok: true, results: res.data.results || [] };
+      });
+    }
+    _domDel.busy = true;
+    mmDomDelSyncBtn();
+    setText2("mm-domain-del-result", "Siliniyor…");
+    req.then(function (out) {
+      _domDel.busy = false;
+      var box = document.getElementById("mm-domain-del-result");
+      if (!out.ok) {
+        if (box) box.textContent = out.error;
+        mmDomDelSyncBtn();
+        return;
+      }
+      if (box) box.innerHTML = '<ul style="margin:0;padding-left:1.1rem;">' + out.results.map(mmDomDelResultHtml).join("") + "</ul>" +
+        '<p style="margin-top:0.4rem;">DNS kayıtlarını yukarıdaki listeden elle silmeyi unutma.</p>';
+      var dnsWrap = document.getElementById("mm-domain-del-dns-wrap");
+      if (dnsWrap) dnsWrap.open = true;
+      out.results.forEach(function (r) { if (r.ok) delete _mmDomainSel[String(r.domain_id)]; });
+      _domDel.done = true;
+      mmDomDelSyncBtn();
+      refreshDomains();
+    });
+  }
+
   function openTenantDeleteModal(id, name) {
     document.getElementById("mm-tenant-del-id").value = String(id);
     var text = document.getElementById("mm-tenant-del-text");
@@ -1687,6 +1890,35 @@
       document.getElementById("mm-tenant-del-modal")?.addEventListener("click", function (e) {
         if (e.target.id === "mm-tenant-del-modal") closeModal("mm-tenant-del-modal");
       });
+      document.getElementById("mm-domains-bulk-delete")?.addEventListener("click", function () {
+        var ids = mmSelectedDomainIds();
+        if (ids.length) openDomainDeleteModal(ids);
+      });
+      document.getElementById("mm-domains-sel-all")?.addEventListener("change", function (e) {
+        var on = !!e.target.checked;
+        document.querySelectorAll("#mm-domains-table .mm-dom-sel").forEach(function (b) {
+          b.checked = on;
+          if (on) _mmDomainSel[b.getAttribute("data-id")] = true;
+          else delete _mmDomainSel[b.getAttribute("data-id")];
+        });
+        mmSyncDomainSelUi();
+      });
+      document.getElementById("mm-domains-table")?.addEventListener("change", function (e) {
+        var box = e.target.closest(".mm-dom-sel");
+        if (!box) return;
+        if (box.checked) _mmDomainSel[box.getAttribute("data-id")] = true;
+        else delete _mmDomainSel[box.getAttribute("data-id")];
+        mmSyncDomainSelUi();
+      });
+      document.getElementById("mm-domain-del-confirm")?.addEventListener("input", mmDomDelSyncBtn);
+      document.getElementById("mm-domain-del-confirm-btn")?.addEventListener("click", mmDomDelSubmit);
+      document.getElementById("mm-domain-del-lookup")?.addEventListener("click", function () { mmDomDelLoad(true); });
+      document.getElementById("mm-domain-del-cancel")?.addEventListener("click", function () {
+        closeModal("mm-domain-del-modal");
+      });
+      document.getElementById("mm-domain-del-modal")?.addEventListener("click", function (e) {
+        if (e.target.id === "mm-domain-del-modal" && !_domDel.busy) closeModal("mm-domain-del-modal");
+      });
 
       document.addEventListener("click", function (e) {
         var sus = e.target.closest(".mm-suspend");
@@ -1839,6 +2071,11 @@
             }
             refreshDomains();
           });
+          return;
+        }
+        var delDom = e.target.closest(".mm-del-domain");
+        if (delDom) {
+          openDomainDeleteModal([Number(delDom.getAttribute("data-id"))]);
           return;
         }
         var alloc = e.target.closest(".mm-alloc");
