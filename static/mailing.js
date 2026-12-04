@@ -3815,9 +3815,9 @@
         "<td style='" + bounceCls + "'>" + bounce + "%</td>" +
         "<td>" + esc(d.notes || "") + "</td>" +
         '<td class="mm-actions-cell">' +
-          '<button class="mm-btn mm-btn-xs" onclick="mailCheckDomainDns(' + d.id + ')" title="DNS kontrol et" style="margin-right:4px">🔍 DNS</button>' +
+          '<button type="button" class="btn btn-sm mail-check-domain-dns" data-id="' + d.id + '" title="DNS kontrol et" style="margin-right:4px">DNS</button>' +
           mmIconBtn("mail-edit-domain", "Domain düzenle", "edit", 'data-id="' + d.id + '"') +
-          ' <button class="mm-btn mm-btn-xs mm-btn-danger" onclick="mailDeleteDomain(' + d.id + ',\'' + esc(d.domain) + '\')" title="Domain sil" style="margin-left:4px">🗑</button>' +
+          ' <button type="button" class="btn btn-sm mail-del-domain" data-id="' + d.id + '" data-name="' + esc(d.domain) + '" title="Domain sil" style="margin-left:4px">Sil</button>' +
         "</td></tr>";
     }).join("");
   }
@@ -3838,9 +3838,9 @@
         "<td>" + esc(c.host || "") + ":" + (c.port || 465) + "<br><small style='color:#888'>" + esc(c.username || "") + "</small></td>" +
         "<td>" + activeBadge + (c.password_set ? ' <span class="mm-badge mm-badge-ok">Şifre ✓</span>' : ' <span class="mm-badge mm-badge-warn">Şifre —</span>') + "</td>" +
         '<td class="mm-actions-cell">' +
-          '<button class="mm-btn mm-btn-xs" onclick="mailTestSmtpConfig(' + c.id + ')" style="margin-right:4px">⚡ Test</button>' +
+          '<button type="button" class="btn btn-sm mail-test-smtp-config" data-id="' + c.id + '" style="margin-right:4px">Test</button>' +
           mmIconBtn("mail-edit-smtp-config", "SMTP config düzenle", "edit", 'data-id="' + c.id + '"') +
-          ' <button class="mm-btn mm-btn-xs mm-btn-danger" onclick="mailDeleteSmtpConfig(' + c.id + ',\'' + esc(c.name) + '\')" style="margin-left:4px">🗑</button>' +
+          ' <button type="button" class="btn btn-sm mail-del-smtp-config" data-id="' + c.id + '" data-name="' + esc(c.name) + '" style="margin-left:4px">Sil</button>' +
         "</td></tr>";
     }).join("");
   }
@@ -4580,6 +4580,14 @@
           });
         return;
       }
+      var testSmtp = e.target.closest(".mail-test-smtp-config");
+      if (testSmtp) { mailTestSmtpConfig(Number(testSmtp.getAttribute("data-id"))); return; }
+      var delSmtp = e.target.closest(".mail-del-smtp-config");
+      if (delSmtp) { mailDeleteSmtpConfig(Number(delSmtp.getAttribute("data-id")), delSmtp.getAttribute("data-name") || ""); return; }
+      var checkDns = e.target.closest(".mail-check-domain-dns");
+      if (checkDns) { mailCheckDomainDns(Number(checkDns.getAttribute("data-id"))); return; }
+      var delDom = e.target.closest(".mail-del-domain");
+      if (delDom) { mailDeleteDomain(Number(delDom.getAttribute("data-id")), delDom.getAttribute("data-name") || ""); return; }
       var editD = e.target.closest(".mail-edit-domain");
       if (editD) {
         var did = Number(editD.getAttribute("data-id"));
