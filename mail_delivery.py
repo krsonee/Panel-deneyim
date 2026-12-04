@@ -338,7 +338,9 @@ def deliver_mail(
             safe_rollback(conn)
         return send_id, "failed", reason
 
-    if is_suppressed(conn, to_email):
+    is_tx = (channel or "") == "tx"
+    # İşlem maili (şifre / onay) pazarlama engeline takılmaz.
+    if not is_tx and is_suppressed(conn, to_email):
         send_id = insert_returning_id(
             conn,
             """
@@ -364,6 +366,8 @@ def deliver_mail(
     try:
         from mail_domain_health import domain_is_send_blocked
         blocked, block_reason = domain_is_send_blocked(conn, domain_id)
+        if is_tx and blocked and "daily_cap" in (block_reason or ""):
+            blocked = False
         if blocked:
             send_id = insert_returning_id(
                 conn,
@@ -427,6 +431,8 @@ def deliver_mail(
                 credit_tenant_id = int(row_get(crow, "tenant_id"))
         from mail_credit import credit_blocks_send
         c_blocked, c_reason = credit_blocks_send(conn, tenant_id=credit_tenant_id)
+        if is_tx:
+            c_blocked = False
         if c_blocked:
             send_id = insert_returning_id(
                 conn,
@@ -518,7 +524,9 @@ def deliver_mail(
 
     unsub_http = ""
     try:
-        if tracked_html:
+        if is_tx:
+            pass
+        elif tracked_html:
             tracked_html, unsub_http = inject_ops_footer(
                 conn, tracked_html, send_id=send_id, contact_id=contact_id,
                 email=to_email, as_html=True,

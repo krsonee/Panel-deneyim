@@ -240,6 +240,7 @@
     templates: "mailing.templates",
     campaigns: "mailing.campaigns",
     ivr: "mailing.ivr",
+    tx: "mailing.settings",
     reports: "mailing.reports",
     settings: "mailing.settings"
   };
@@ -257,7 +258,7 @@
   }
 
   function mailFirstAllowedTab() {
-    var order = ["dashboard", "relations", "smartico", "crm", "templates", "campaigns", "ivr", "reports", "settings"];
+    var order = ["dashboard", "relations", "smartico", "crm", "templates", "campaigns", "tx", "ivr", "reports", "settings"];
     for (var i = 0; i < order.length; i++) {
       if (mailHas(MAIL_TAB_PERMS[order[i]])) return order[i];
     }
@@ -998,6 +999,7 @@
       templates: "templates",
       campaigns: "campaigns",
       ivr: "ivr",
+      tx: "tx",
       reports: "reports",
       settings: "settings"
     };
@@ -1028,6 +1030,7 @@
       mailLoadSelects().then(mailLoadCampaigns);
     }
     else if (tab === "ivr") { mailLoadSelects().then(mailLoadIvr); }
+    else if (tab === "tx") mailLoadTx();
     else if (tab === "reports") mailLoadReports();
     else if (tab === "settings") mailLoadSettings();
   }
@@ -5691,6 +5694,107 @@
   function bindClick(id, fn) {
     var el = document.getElementById(id);
     if (el) el.addEventListener("click", fn);
+  }
+
+  function mailLoadTx() {
+    var box = document.getElementById("mail-tx-cards");
+    if (!box) return;
+    mailApi("/api/mailing/tx").then(function (res) {
+      if (!res || !res.ok) {
+        mailToast((res && res.data && res.data.error) || "İşlem mailleri alınamadı");
+        return;
+      }
+      var keyEl = document.getElementById("mail-tx-key");
+      if (keyEl) keyEl.value = res.data.api_key || "";
+      var sample = document.getElementById("mail-tx-sample");
+      if (sample) {
+        sample.textContent = 'Örnek gövde: {"type":"verify","to":"uye@gmail.com","name":"Ahmet","code":"483921","link":"https://site.com/onay"}';
+      }
+      var rows = res.data.templates || [];
+      box.innerHTML = rows.map(function (t) {
+        return '<section class="card" style="margin-bottom:1rem;" data-tx-key="' + esc(t.key) + '">' +
+          '<div class="card-head"><span>' + esc(t.title) + '</span><span class="muted">' + esc(t.needs) + '</span></div>' +
+          '<div class="card-body">' +
+          '<label>Konu</label><input type="text" class="mail-tx-subject" value="' + esc(t.subject || "") + '">' +
+          '<label style="margin-top:0.45rem;">HTML</label>' +
+          '<textarea class="mail-tx-html" rows="8">' + esc(t.html_body || "") + '</textarea>' +
+          '<label class="mm-switch" style="margin-top:0.55rem;">' +
+          '<input type="checkbox" class="mail-tx-active"' + (t.active ? " checked" : "") + '>' +
+          '<span class="mm-switch-track"></span><span>Açık</span></label>' +
+          '<div style="display:flex;gap:0.45rem;margin-top:0.6rem;">' +
+          '<button type="button" class="btn btn-sm btn-primary mail-tx-save">Kaydet</button>' +
+          '<button type="button" class="btn btn-sm mail-tx-test">Test gönder</button>' +
+          '</div></div></section>';
+      }).join("");
+      var sends = res.data.sends || [];
+      var tbody = document.getElementById("mail-tx-sends");
+      if (!tbody) return;
+      if (!sends.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="empty">Henüz yok</td></tr>';
+        return;
+      }
+      tbody.innerHTML = sends.map(function (s) {
+        return "<tr><td>" + esc(fmtTime(s.created_at)) + "</td><td>" + esc(s.to_email || "") +
+          "</td><td>" + esc(s.subject || "") + "</td><td>" + mmStatusBadge(s.status) +
+          "</td><td>" + esc(s.error || "") + "</td></tr>";
+      }).join("");
+    });
+  }
+
+  bindClick("mail-tx-copy", function () {
+    var val = (document.getElementById("mail-tx-key") || {}).value || "";
+    if (!val) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(function () { mailToast("Anahtar kopyalandı"); });
+    }
+  });
+  bindClick("mail-tx-rotate", function () {
+    if (!confirm("Eski anahtar ölür. Siteye yeni anahtarı yazman gerekir.")) return;
+    mailApi("/api/mailing/tx/key", { method: "POST", body: {} }).then(function (res) {
+      if (!res || !res.ok) {
+        mailToast((res && res.data && res.data.error) || "Anahtar yenilenemedi");
+        return;
+      }
+      var keyEl = document.getElementById("mail-tx-key");
+      if (keyEl) keyEl.value = res.data.api_key || "";
+      mailToast("Yeni anahtar hazır");
+    });
+  });
+  var txCards = document.getElementById("mail-tx-cards");
+  if (txCards) {
+    txCards.addEventListener("click", function (e) {
+      var save = e.target.closest(".mail-tx-save");
+      var test = e.target.closest(".mail-tx-test");
+      if (!save && !test) return;
+      var card = e.target.closest("[data-tx-key]");
+      if (!card) return;
+      var typeKey = card.getAttribute("data-tx-key");
+      var subject = (card.querySelector(".mail-tx-subject") || {}).value || "";
+      var html = (card.querySelector(".mail-tx-html") || {}).value || "";
+      var active = !!(card.querySelector(".mail-tx-active") || {}).checked;
+      if (save) {
+        mailApi("/api/mailing/tx/templates/" + encodeURIComponent(typeKey), {
+          method: "PATCH",
+          body: { subject: subject, html_body: html, active: active }
+        }).then(function (res) {
+          mailToast((res && res.ok) ? "Kaydedildi" : ((res && res.data && res.data.error) || "Kaydedilemedi"));
+        });
+        return;
+      }
+      var to = prompt("Test adresi", "");
+      if (!to) return;
+      mailApi("/api/mailing/tx/test", {
+        method: "POST",
+        body: { type: typeKey, to: to, name: "Test", code: "123456", link: "https://mikromail.onrender.com" }
+      }).then(function (res) {
+        if (!res || !res.ok || !(res.data && res.data.ok)) {
+          mailToast((res && res.data && (res.data.error || res.data.status)) || "Test gitmedi");
+          return;
+        }
+        mailToast("Test gitti");
+        mailLoadTx();
+      });
+    });
   }
 
   function debounce(fn, ms) {

@@ -9144,4 +9144,88 @@ def create_mailing_blueprint(permission_required):
             "mode": mode,
         })
 
+    @bp.route("/tx", methods=["GET"])
+    @mail_perm(*MAIL_SET)
+    def tx_overview():
+        from mail_tx import list_templates, recent_sends, tx_key
+        with closing(get_db()) as conn:
+            key = tx_key(conn)
+            templates = list_templates(conn)
+            sends = recent_sends(conn)
+            conn.commit()
+        return jsonify({"api_key": key, "templates": templates, "sends": sends})
+
+    @bp.route("/tx/key", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def tx_rotate_key():
+        from mail_tx import rotate_tx_key
+        with closing(get_db()) as conn:
+            key = rotate_tx_key(conn)
+            conn.commit()
+        return jsonify({"api_key": key})
+
+    @bp.route("/tx/templates/<type_key>", methods=["PATCH"])
+    @mail_perm(*MAIL_SET)
+    def tx_save_template(type_key):
+        from mail_tx import save_template
+        data = request.get_json(silent=True) or {}
+        try:
+            with closing(get_db()) as conn:
+                save_template(
+                    conn,
+                    type_key,
+                    data.get("subject") or "",
+                    data.get("html_body") or "",
+                    bool(data.get("active", True)),
+                )
+                conn.commit()
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True})
+
+    @bp.route("/tx/test", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def tx_test_send():
+        from mail_tx import send_transactional
+        data = request.get_json(silent=True) or {}
+        with closing(get_db()) as conn:
+            result = send_transactional(
+                conn,
+                type_key=(data.get("type") or "").strip(),
+                to_email=(data.get("to") or "").strip(),
+                name=(data.get("name") or "Test").strip(),
+                code=(data.get("code") or "123456").strip(),
+                link=(data.get("link") or "https://mikromail.onrender.com").strip(),
+            )
+            conn.commit()
+        code = 200 if result.get("ok") else 400
+        return jsonify(result), code
+
+    @bp.route("/tx/send", methods=["POST"])
+    def tx_send_public():
+        """Site çağırır. Oturum yok. Başlık: X-Tx-Key."""
+        import secrets as _secrets
+        from mail_tx import send_transactional, tx_key
+        given = (request.headers.get("X-Tx-Key") or "").strip()
+        if not given:
+            auth = (request.headers.get("Authorization") or "").strip()
+            if auth.lower().startswith("bearer "):
+                given = auth[7:].strip()
+        data = request.get_json(silent=True) or {}
+        with closing(get_db()) as conn:
+            expected = tx_key(conn)
+            if not given or not expected or not _secrets.compare_digest(given, expected):
+                return jsonify({"error": "Anahtar geçersiz."}), 401
+            result = send_transactional(
+                conn,
+                type_key=(data.get("type") or "").strip(),
+                to_email=(data.get("to") or data.get("email") or "").strip(),
+                name=(data.get("name") or "").strip(),
+                code=str(data.get("code") or "").strip(),
+                link=(data.get("link") or "").strip(),
+            )
+            conn.commit()
+        code = 200 if result.get("ok") else 400
+        return jsonify(result), code
+
     return bp

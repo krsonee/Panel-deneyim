@@ -74,6 +74,7 @@
     <button type="button" class="acc-tab" data-mail-tab="templates" data-perm="mailing.templates">Şablonlar</button>
     <button type="button" class="acc-tab" data-mail-tab="campaigns" data-perm="mailing.campaigns">Kampanyalar</button>
     <button type="button" class="acc-tab" data-mail-tab="ivr" data-perm="mailing.ivr">IVR</button>
+    <button type="button" class="acc-tab" data-mail-tab="tx" data-perm="mailing.settings">İşlem mailleri</button>
     <button type="button" class="acc-tab" data-mail-tab="reports" data-perm="mailing.reports">Raporlar</button>
     <button type="button" class="acc-tab" data-mail-tab="settings" data-perm="mailing.settings">Ayarlar</button>
   </div>
@@ -838,6 +839,32 @@
             <tbody id="mail-camp-table"><tr><td colspan="6" class="empty">Veri yok</td></tr></tbody>
           </table>
         </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- İşlem mailleri -->
+  <div class="acc-pane" id="mail-pane-tx" data-mail-pane="tx" hidden>
+    <section class="card" style="margin-bottom:1rem;">
+      <div class="card-head"><span>Site anahtarı</span></div>
+      <div class="card-body">
+        <p class="hint" style="margin:0 0 0.6rem;">Hoş geldin, üyelik onayı, şifremi unuttum ve şifre değişti mailleri kampanyadan ayrı gider. Günlük toplu tavan bunları kesmez. Site bu adresi çağırır: <code>POST /api/mailing/tx/send</code> başlık <code>X-Tx-Key</code>.</p>
+        <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
+          <input type="text" id="mail-tx-key" readonly style="flex:1;min-width:220px;">
+          <button type="button" class="btn btn-sm" id="mail-tx-copy">Kopyala</button>
+          <button type="button" class="btn btn-sm" id="mail-tx-rotate">Yeni anahtar</button>
+        </div>
+        <p class="hint" id="mail-tx-sample" style="margin:0.55rem 0 0;"></p>
+      </div>
+    </section>
+    <div id="mail-tx-cards"></div>
+    <section class="card">
+      <div class="card-head"><span>Son işlem mailleri</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Zaman</th><th>Adres</th><th>Konu</th><th>Durum</th><th>Not</th></tr></thead>
+          <tbody id="mail-tx-sends"><tr><td colspan="5" class="empty">Henüz yok</td></tr></tbody>
+        </table>
       </div>
     </section>
   </div>
