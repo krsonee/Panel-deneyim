@@ -3439,35 +3439,70 @@ def _purge_all_mail_contacts_now(conn):
     return before
 
 
-def _purge_all_mail_domains_once():
-    """Mevcut tüm domainleri bir kerelik sil — 2026-12-04 yeni domain sistemi.
+_FRESH_START_WIPE_TABLES = (
+    "mail_campaign_recipients",
+    "mail_click_links",
+    "mail_ivr_events",
+    "mail_sends",
+    "mail_unsub_tokens",
+    "mail_crm_notes",
+    "mail_crm_tasks",
+    "mail_campaigns",
+    "mail_scrub_jobs",
+    "mail_import_jobs",
+    "mail_mx_cache",
+    "mail_usage_daily",
+    "mail_contact_tags",
+    "mail_contacts",
+    "mail_domain_allocations",
+    "mail_smtp_configs",
+)
 
-    mail_settings flag ile tekrarlanmaz.
+
+def _purge_all_mail_domains_once():
+    """Bir kerelik sıfır panel: domainler, kontaklar, kampanyalar ve bağlı tüm kayıtlar.
+
+    Şablonlar, ayarlar, kullanıcılar ve suppression (unsub/bounce) listesi korunur —
+    suppression silinirse aynı liste tekrar yüklendiğinde şikayet edenlere yine gider.
     """
-    flag = "purge_all_domains_v20261204a"
+    flag = "fresh_start_v20261204b"
     with closing(get_db()) as conn:
         if (get_mail_setting(conn, flag, "") or "").strip() == "1":
-            return  # Zaten çalıştı
+            return
+        before_contacts = before_domains = -1
         try:
-            count = int(scalar(conn, "SELECT COUNT(*) FROM mail_domains") or 0)
-            if count == 0:
-                upsert_mail_setting(conn, flag, "1")
+            before_contacts = int(scalar(conn, "SELECT COUNT(*) FROM mail_contacts") or 0)
+            before_domains = int(scalar(conn, "SELECT COUNT(*) FROM mail_domains") or 0)
+        except Exception:
+            safe_rollback(conn)
+        for stmt in (
+            "UPDATE mail_ivr_rules SET domain_id = NULL",
+            "UPDATE mail_settings SET value = '' WHERE key = 'default_domain_id'",
+        ):
+            try:
+                execute(conn, stmt)
                 conn.commit()
-                return
-            # Domainlere bağlı kampanyaları domain_id = NULL yap
-            execute(conn, "UPDATE mail_campaigns SET domain_id = NULL WHERE domain_id IS NOT NULL")
-            execute(conn, "UPDATE mail_ivr_rules SET domain_id = NULL WHERE domain_id IS NOT NULL")
-            execute(conn, "DELETE FROM mail_domain_allocations")
+            except Exception:
+                safe_rollback(conn)
+        for table in _FRESH_START_WIPE_TABLES:
+            try:
+                execute(conn, f"DELETE FROM {table}")
+                conn.commit()
+            except Exception as exc:
+                print(f"⚠️  fresh start {table}: {exc}")
+                safe_rollback(conn)
+        try:
             execute(conn, "DELETE FROM mail_domains")
             upsert_mail_setting(conn, flag, "1")
             conn.commit()
-            print(f"✉️  startup domain purge: {count} domain silindi (2026-12-04 migration)")
         except Exception as exc:
-            print(f"⚠️  startup domain purge error: {exc}")
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            print(f"⚠️  fresh start mail_domains: {exc}")
+            safe_rollback(conn)
+            return
+        _invalidate_mail_stats_cache()
+        print(
+            f"🧹 mailing fresh start: contacts≈{before_contacts} domains≈{before_domains} silindi flag={flag}"
+        )
 
 
 def _delivery_health_snapshot(conn, tenant_id=None):
