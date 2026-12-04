@@ -3439,6 +3439,37 @@ def _purge_all_mail_contacts_now(conn):
     return before
 
 
+def _purge_all_mail_domains_once():
+    """Mevcut tüm domainleri bir kerelik sil — 2026-12-04 yeni domain sistemi.
+
+    mail_settings flag ile tekrarlanmaz.
+    """
+    flag = "purge_all_domains_v20261204a"
+    with closing(get_db()) as conn:
+        if (get_mail_setting(conn, flag, "") or "").strip() == "1":
+            return  # Zaten çalıştı
+        try:
+            count = int(scalar(conn, "SELECT COUNT(*) FROM mail_domains") or 0)
+            if count == 0:
+                upsert_mail_setting(conn, flag, "1")
+                conn.commit()
+                return
+            # Domainlere bağlı kampanyaları domain_id = NULL yap
+            execute(conn, "UPDATE mail_campaigns SET domain_id = NULL WHERE domain_id IS NOT NULL")
+            execute(conn, "UPDATE mail_ivr_rules SET domain_id = NULL WHERE domain_id IS NOT NULL")
+            execute(conn, "DELETE FROM mail_domain_allocations")
+            execute(conn, "DELETE FROM mail_domains")
+            upsert_mail_setting(conn, flag, "1")
+            conn.commit()
+            print(f"✉️  startup domain purge: {count} domain silindi (2026-12-04 migration)")
+        except Exception as exc:
+            print(f"⚠️  startup domain purge error: {exc}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
+
 def _delivery_health_snapshot(conn, tenant_id=None):
     """Gerçek SMTP mi, stub/simüle mi — son 7 gün özeti (şifre yazmaz).
 
@@ -3803,6 +3834,11 @@ def create_mailing_blueprint(permission_required):
         _purge_all_mail_contacts_once()
     except Exception as exc:
         print(f"⚠️  startup contacts purge: {exc}")
+    # 2026-12-04: tüm domainleri sil — sıfırdan yeni domain sistemiyle yeniden eklenecek
+    try:
+        _purge_all_mail_domains_once()
+    except Exception as exc:
+        print(f"⚠️  startup domains purge: {exc}")
     bp = Blueprint("mailing", __name__, url_prefix="/api/mailing")
 
     def mail_perm(*keys):
