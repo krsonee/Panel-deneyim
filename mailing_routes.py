@@ -7985,7 +7985,10 @@ def create_mailing_blueprint(permission_required):
             spf_detail = f"DNS hatası: {str(e)[:80]}"
 
         # DKIM kontrolü (selector._domainkey.domain)
-        dkim_selectors = ["default", "mail", "dkim", from_local, "s1", "k1"]
+        dkim_selectors = [
+            "aliyun-ap-southeast-1", "aliyun", "alidm",
+            "default", "mail", "dkim", from_local, "s1", "k1",
+        ]
         for sel in dkim_selectors:
             try:
                 answers = dns.resolver.resolve(f"{sel}._domainkey.{domain}", "TXT")
