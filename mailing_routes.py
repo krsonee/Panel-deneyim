@@ -360,10 +360,6 @@ def _mail_logo_url():
     return f"{base}/m/assets/makrobet-logo-mail.jpg?v=20260907a"
 
 
-def _bizzo_logo_url():
-    base = (_public_base() or "https://mikromail.onrender.com").rstrip("/")
-    return f"{base}/m/assets/bizzo-logo.png?v=20260907a"
-
 
 def _not_spam_dest_url():
     """«Spam değil olarak işaretledim» onay sayfası — Gmail bunu söylemez, bu buton bizim kaydımız."""
@@ -436,8 +432,6 @@ def _apply_mail_assets(text):
         text,
         flags=re.I,
     )
-    if "__BIZZO_LOGO__" in text:
-        text = text.replace("__BIZZO_LOGO__", _bizzo_logo_url())
     if "__NOT_SPAM_URL__" in text:
         text = text.replace("__NOT_SPAM_URL__", _not_spam_dest_url())
     promo_map = {
@@ -458,7 +452,6 @@ def _apply_mail_assets(text):
 def _bake_mail_logo_urls_in_templates(conn):
     """DB'deki şablonlarda __MAIL_LOGO__ / eski static logo → mutlak /m/assets JPG."""
     logo = _mail_logo_url()
-    bizzo = _bizzo_logo_url()
     rows = fetchall(conn, "SELECT id, html_body, text_body FROM mail_templates") or []
     n = 0
     for row in rows:
@@ -469,8 +462,8 @@ def _bake_mail_logo_urls_in_templates(conn):
         if new_html:
             if "__MAIL_LOGO__" in new_html:
                 new_html = new_html.replace("__MAIL_LOGO__", logo)
-            if "__BIZZO_LOGO__" in new_html:
-                new_html = new_html.replace("__BIZZO_LOGO__", bizzo)
+            # Bizzo placeholder'ı da temizle (artık yok)
+            new_html = new_html.replace("__BIZZO_LOGO__", "")
             new_html = re.sub(
                 r"https?://[^\"'\s]+/static/mailing/makrobet-logo-mail\.(?:png|jpg)(?:\?[^\"'\s]*)?",
                 logo,
@@ -3754,39 +3747,13 @@ def create_mailing_blueprint(permission_required):
             except Exception as fs_exc:
                 print(f"⚠️  davet 250 FS seed: {fs_exc}")
             try:
-                from mail_template_seeds_bizzo import seed_bizzo_mail_templates
-                # Wipe sonrası auto-seed kapalıysa Bizzo da geri gelmesin
-                _bz = seed_bizzo_mail_templates(conn, overwrite=True)
-                if _bz.get("skipped"):
-                    print("✉️  Bizzo 2026 seed skipped (wipe auto-seed off)")
-                else:
-                    print(
-                        f"✉️  seeded Bizzo 2026 templates: "
-                        f"added={_bz.get('added')} updated={_bz.get('updated')}"
-                    )
-            except Exception as seed_exc:
-                print(f"⚠️  mail template seed bizzo 2026: {seed_exc}")
-            try:
                 from mail_template_seeds import seed_makrobet_mail_templates
-                from mail_template_seeds_bizzo import seed_bizzo_mail_templates
                 _seed_res = seed_makrobet_mail_templates(conn)
-                _bizzo_res = seed_bizzo_mail_templates(conn)
                 n = (_seed_res.get("added", 0) + _seed_res.get("updated", 0)) if isinstance(_seed_res, dict) else int(_seed_res or 0)
-                nb = (_bizzo_res.get("added", 0) + _bizzo_res.get("updated", 0)) if isinstance(_bizzo_res, dict) else int(_bizzo_res or 0)
                 if n:
                     print(f"✉️  seeded {n} Makrobet mail templates")
-                if nb:
-                    print(f"✉️  seeded {nb} Bizzo mail templates")
             except Exception as seed_exc:
                 print(f"⚠️  mail template seed: {seed_exc}")
-            try:
-                # Seed'ler tenant_id belirtmeden INSERT eder (sütun DEFAULT'u
-                # yüzünden yanlış tenant'a düşebilir) — seed'ler bittikten
-                # SONRA burada, doğru sahibe (varsa) tekrar tayin ediyoruz.
-                from mail_tenant import _repair_bizzo_template_ownership
-                _repair_bizzo_template_ownership(conn)
-            except Exception as repair_exc:
-                print(f"⚠️  bizzo template ownership repair: {repair_exc}")
             try:
                 baked = _bake_mail_logo_urls_in_templates(conn)
                 conn.commit()
@@ -5667,52 +5634,27 @@ def create_mailing_blueprint(permission_required):
     @bp.route("/templates/reseed", methods=["POST"])
     @mail_perm(*MAIL_TPL)
     def reseed_templates():
-        """Makrobet + Bizzo HTML şablonlarını günceller / eksikleri ekler.
+        """Makrobet HTML şablonlarını günceller / eksikleri ekler.
 
-        Platform-genelinde tüm marka paketlerini yeniden yazan bir bakım
-        işlemi — tek bir firma tetikleyip başka firmanın şablonlarını
-        değiştiremesin diye SADECE süper admin çalıştırabilir.
+        Platform-genelinde tüm şablonları yenileyen bakım işlemi —
+        SADECE süper admin çalıştırabilir.
         """
         from flask import session as _sess
         if not _sess.get("mail_is_superadmin"):
             return jsonify({"error": "Bu işlem yalnızca süper admin hesabı içindir."}), 403
         from mail_template_seeds import seed_makrobet_mail_templates
-        from mail_template_seeds_bizzo import seed_bizzo_mail_templates
 
         with closing(get_db()) as conn:
-            # insert_missing=False: bu buton "şablonları Makrobet stiline
-            # GÜNCELLE" — sadece isim eşleşen MEVCUT şablonların HTML/subject'ini
-            # tazeler. Kullanıcının bilerek sildiği (tek tek ya da "Tüm
-            # şablonları sil" ile) şablonları asla geri getirmez — önceden
-            # insert_missing hiç yoktu ve bu buton silinen her şeyi diriltiyordu.
             result = seed_makrobet_mail_templates(
                 conn, force_missing=True, overwrite=True, allow_when_skipped=True,
                 insert_missing=False,
             )
-            bizzo = seed_bizzo_mail_templates(
-                conn, force_missing=True, overwrite=True, allow_when_skipped=True,
-                insert_missing=False,
-            )
-            # Seed INSERT'leri tenant_id belirtmeden yapılır (sütun DEFAULT'u
-            # yüzünden yanlış firmaya — genelde Makro'ya — düşebilir); bu
-            # on-demand route'ta hemen ardından düzeltmezsek sunucu yeniden
-            # başlayana kadar Bizzo şablonu Makro tarafında görünür kalırdı.
-            try:
-                from mail_tenant import _repair_bizzo_template_ownership
-                _repair_bizzo_template_ownership(conn)
-            except Exception:
-                pass
         if not isinstance(result, dict):
             result = {"added": int(result or 0), "updated": 0}
-        if not isinstance(bizzo, dict):
-            bizzo = {"added": int(bizzo or 0), "updated": 0}
-        added = int(result.get("added") or 0) + int(bizzo.get("added") or 0)
-        updated = int(result.get("updated") or 0) + int(bizzo.get("updated") or 0)
-        if added or updated:
-            msg = f"{updated} HTML güncellendi · {added} yeni (Makrobet + Bizzo)"
-        else:
-            msg = "Değişiklik yok"
-        return jsonify({"ok": True, "added": added, "updated": updated, "bizzo": bizzo, "message": msg})
+        added   = int(result.get("added") or 0)
+        updated = int(result.get("updated") or 0)
+        msg = f"{updated} HTML güncellendi · {added} yeni" if (added or updated) else "Değişiklik yok"
+        return jsonify({"ok": True, "added": added, "updated": updated, "message": msg})
 
     @bp.route("/templates/wipe-all", methods=["POST"])
     @mail_perm(*MAIL_TPL)
@@ -7771,8 +7713,7 @@ def create_mailing_blueprint(permission_required):
     def _domain_public(row):
         try:
             from mail_tenant import enrich_domain_public
-
-            return enrich_domain_public(row)
+            d = enrich_domain_public(row)
         except Exception:
             d = _row(row) if row else None
             if not d:
@@ -7781,7 +7722,47 @@ def create_mailing_blueprint(permission_required):
             d["smtp_password_set"] = bool(pw)
             d["smtp_password"] = ""
             d.pop("smtp_password_enc", None)
-            return d
+        if not d:
+            return None
+        # Yeni alanlar — eksikse sıfır ver
+        d.setdefault("spf_ok", 0)
+        d.setdefault("dkim_ok", 0)
+        d.setdefault("dmarc_ok", 0)
+        d.setdefault("dns_checked_at", "")
+        d.setdefault("bounce_rate_7d", 0.0)
+        d.setdefault("complaint_rate_7d", 0.0)
+        d.setdefault("health_score", 0)
+        d.setdefault("smtp_config_id", None)
+        return d
+
+    def _smtp_config_public(row):
+        """SMTP config satırını API'ye hazır dict'e çevirir (şifreyi maskeler)."""
+        d = _row(row) if row else None
+        if not d:
+            return None
+        d["password_set"] = bool((d.get("password_enc") or "").strip())
+        d.pop("password_enc", None)
+        return d
+
+    def _compute_domain_health(conn, domain_id):
+        """Domain sağlık skoru hesapla (0-100)."""
+        row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (domain_id,))
+        if not row:
+            return 0
+        row = dict(row)
+        score = 0
+        # DNS puanları
+        if row.get("spf_ok"):   score += 25
+        if row.get("dkim_ok"):  score += 25
+        if row.get("dmarc_ok"): score += 20
+        # Domain aktif mi
+        if (row.get("status") or "") == "active": score += 10
+        # Bounce rate
+        br = float(row.get("bounce_rate_7d") or 0)
+        if br == 0:       score += 20
+        elif br < 2.0:    score += 15
+        elif br < 5.0:    score += 5
+        return min(100, score)
 
     @bp.route("/domains", methods=["GET"])
     @mail_perm(*MAIL_SET)
@@ -7801,7 +7782,181 @@ def create_mailing_blueprint(permission_required):
                 rows = list_allocated_domains(conn, int(tid))
             else:
                 rows = fetchall(conn, "SELECT * FROM mail_domains ORDER BY id ASC")
-        return jsonify({"domains": [_domain_public(r) for r in (rows or [])]})
+            # SMTP config'leri de döndür
+            smtp_rows = fetchall(conn, "SELECT * FROM mail_smtp_configs ORDER BY id ASC") or []
+        domains_out = []
+        for r in (rows or []):
+            d = _domain_public(r)
+            if d:
+                # Sağlık skorunu hesapla
+                try:
+                    with closing(get_db()) as _c:
+                        d["health_score"] = _compute_domain_health(_c, d["id"])
+                except Exception:
+                    pass
+                domains_out.append(d)
+        return jsonify({
+            "domains": domains_out,
+            "smtp_configs": [_smtp_config_public(r) for r in smtp_rows],
+        })
+
+    @bp.route("/domains", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def create_domain():
+        """Yeni domain ekle."""
+        from mail_delivery import normalize_mail_domain, normalize_from_local
+        data = request.get_json(silent=True) or {}
+        domain_raw = (data.get("domain") or "").strip().lower()
+        if not domain_raw or "." not in domain_raw:
+            return jsonify({"error": "Geçerli bir domain giriniz (örn: makrobet.com)"}), 400
+        domain_raw = normalize_mail_domain(domain_raw)
+        from_name  = (data.get("from_name") or "VIP Özel İleti").strip()
+        from_local = normalize_from_local(data.get("from_local") or "noreply", default="noreply")
+        notes      = (data.get("notes") or "").strip()
+        smtp_config_id = data.get("smtp_config_id") or None
+        now = iso(utcnow())
+        with closing(get_db()) as conn:
+            existing = fetchone(conn, "SELECT id FROM mail_domains WHERE domain = ?", (domain_raw,))
+            if existing:
+                return jsonify({"error": f"Bu domain zaten kayıtlı: {domain_raw}"}), 409
+            new_id = insert_returning_id(
+                conn,
+                """
+                INSERT INTO mail_domains
+                    (domain, status, from_name, from_local, dns_status, notes,
+                     smtp_config_id, spf_ok, dkim_ok, dmarc_ok, dns_checked_at,
+                     bounce_rate_7d, complaint_rate_7d, health_score, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '', 0.0, 0.0, 0, ?)
+                """,
+                (domain_raw, "pending", from_name, from_local, "unconfigured", notes, smtp_config_id, now),
+            )
+            conn.commit()
+            row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (new_id,))
+        return jsonify({"domain": _domain_public(row)}), 201
+
+    @bp.route("/domains/<int:domain_id>", methods=["DELETE"])
+    @mail_perm(*MAIL_SET)
+    def delete_domain(domain_id):
+        """Domain sil."""
+        from flask import session as _sess
+        with closing(get_db()) as conn:
+            row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (domain_id,))
+            if not row:
+                return jsonify({"error": "Domain bulunamadı."}), 404
+            # Süper admin değilse tenant kontrolü
+            if not _sess.get("mail_is_superadmin"):
+                try:
+                    from mail_tenant import current_tenant_id, assert_tenant_domain
+                    _tid = current_tenant_id()
+                    assert_tenant_domain(conn, int(domain_id), int(_tid) if _tid else None)
+                except PermissionError as p_exc:
+                    return jsonify({"error": str(p_exc)}), 403
+                except Exception:
+                    pass
+            # Bu domain'e bağlı aktif kampanya var mı?
+            active_camp = fetchone(
+                conn,
+                "SELECT id FROM mail_campaigns WHERE domain_id = ? AND status IN ('queued','running','paused')",
+                (domain_id,)
+            )
+            if active_camp:
+                return jsonify({"error": "Bu domain'e bağlı aktif kampanya var, önce durdur."}), 409
+            # Silme
+            execute(conn, "DELETE FROM mail_domain_allocations WHERE domain_id = ?", (domain_id,))
+            execute(conn, "DELETE FROM mail_domains WHERE id = ?", (domain_id,))
+            conn.commit()
+        return jsonify({"ok": True, "deleted_id": domain_id})
+
+    @bp.route("/domains/<int:domain_id>/check-dns", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def check_domain_dns(domain_id):
+        """Domain için SPF/DKIM/DMARC DNS kayıtlarını kontrol et."""
+        import dns.resolver  # dnspython
+        with closing(get_db()) as conn:
+            row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (domain_id,))
+            if not row:
+                return jsonify({"error": "Domain bulunamadı."}), 404
+            domain = dict(row).get("domain", "")
+            from_local = dict(row).get("from_local") or "noreply"
+
+        spf_ok = False
+        dkim_ok = False
+        dmarc_ok = False
+        spf_detail = ""
+        dkim_detail = ""
+        dmarc_detail = ""
+
+        # SPF kontrolü
+        try:
+            answers = dns.resolver.resolve(domain, "TXT")
+            for rdata in answers:
+                txt = str(rdata).strip('"')
+                if "v=spf1" in txt:
+                    spf_ok = True
+                    spf_detail = txt[:120]
+                    break
+            if not spf_ok:
+                spf_detail = "SPF kaydı bulunamadı"
+        except Exception as e:
+            spf_detail = f"DNS hatası: {str(e)[:80]}"
+
+        # DKIM kontrolü (selector._domainkey.domain)
+        dkim_selectors = ["default", "mail", "dkim", from_local, "s1", "k1"]
+        for sel in dkim_selectors:
+            try:
+                answers = dns.resolver.resolve(f"{sel}._domainkey.{domain}", "TXT")
+                for rdata in answers:
+                    txt = str(rdata).strip('"')
+                    if "v=DKIM1" in txt or "k=rsa" in txt:
+                        dkim_ok = True
+                        dkim_detail = f"selector={sel}"
+                        break
+                if dkim_ok:
+                    break
+            except Exception:
+                continue
+        if not dkim_ok:
+            dkim_detail = "DKIM kaydı bulunamadı (default, mail, dkim selector'ları denendi)"
+
+        # DMARC kontrolü
+        try:
+            answers = dns.resolver.resolve(f"_dmarc.{domain}", "TXT")
+            for rdata in answers:
+                txt = str(rdata).strip('"')
+                if "v=DMARC1" in txt:
+                    dmarc_ok = True
+                    dmarc_detail = txt[:120]
+                    break
+            if not dmarc_ok:
+                dmarc_detail = "DMARC kaydı bulunamadı"
+        except Exception as e:
+            dmarc_detail = f"DNS hatası: {str(e)[:80]}"
+
+        now = iso(utcnow())
+        with closing(get_db()) as conn:
+            try:
+                execute(conn, """
+                    UPDATE mail_domains SET
+                        spf_ok = ?, dkim_ok = ?, dmarc_ok = ?, dns_checked_at = ?
+                    WHERE id = ?
+                """, (1 if spf_ok else 0, 1 if dkim_ok else 0, 1 if dmarc_ok else 0, now, domain_id))
+                conn.commit()
+            except Exception:
+                pass
+            row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (domain_id,))
+
+        return jsonify({
+            "domain_id": domain_id,
+            "domain": domain,
+            "spf_ok": spf_ok,
+            "dkim_ok": dkim_ok,
+            "dmarc_ok": dmarc_ok,
+            "spf_detail": spf_detail,
+            "dkim_detail": dkim_detail,
+            "dmarc_detail": dmarc_detail,
+            "checked_at": now,
+            "domain": _domain_public(row),
+        })
 
     @bp.route("/account-quota", methods=["GET"])
     @mail_perm(*MAIL_CAMP)
@@ -7897,6 +8052,7 @@ def create_mailing_blueprint(permission_required):
             status = (data.get("status") if "status" in data else row.get("status") or "pending").strip()
             dns_status = (data.get("dns_status") if "dns_status" in data else row.get("dns_status") or "unconfigured").strip()
             notes = (data.get("notes") if "notes" in data else row.get("notes") or "").strip()
+            smtp_config_id = data.get("smtp_config_id") if "smtp_config_id" in data else row.get("smtp_config_id")
             if "@" in (row.get("domain") or ""):
                 execute(
                     conn,
@@ -7915,6 +8071,12 @@ def create_mailing_blueprint(permission_required):
                     smtp_enc = encrypt_secret(smtp_plain)
                 except Exception:
                     smtp_enc = ""
+            # smtp_config_id güncelle
+            try:
+                execute(conn, "UPDATE mail_domains SET smtp_config_id = ? WHERE id = ?",
+                        (smtp_config_id, domain_id))
+            except Exception:
+                pass
             try:
                 execute(
                     conn,
@@ -7951,6 +8113,156 @@ def create_mailing_blueprint(permission_required):
             conn.commit()
             row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (domain_id,))
         return jsonify({"domain": _domain_public(row)})
+
+    # ── SMTP Config CRUD ──────────────────────────────────────────────────────
+
+    @bp.route("/smtp-configs", methods=["GET"])
+    @mail_perm(*MAIL_SET)
+    def list_smtp_configs():
+        with closing(get_db()) as conn:
+            rows = fetchall(conn, "SELECT * FROM mail_smtp_configs ORDER BY id ASC") or []
+        return jsonify({"smtp_configs": [_smtp_config_public(r) for r in rows]})
+
+    @bp.route("/smtp-configs", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def create_smtp_config():
+        from mail_tenant import encrypt_secret
+        data = request.get_json(silent=True) or {}
+        name     = (data.get("name") or "").strip()
+        provider = (data.get("provider") or "generic").strip()
+        host     = (data.get("host") or "").strip()
+        port     = int(data.get("port") or 465)
+        username = (data.get("username") or "").strip()
+        password = (data.get("password") or "").strip()
+        use_tls  = 1 if data.get("use_tls", True) else 0
+        daily_quota = int(data.get("daily_quota") or 50000)
+        notes    = (data.get("notes") or "").strip()
+        if not name:
+            return jsonify({"error": "Config adı gerekli"}), 400
+        if not host:
+            return jsonify({"error": "SMTP host gerekli"}), 400
+        if not username:
+            return jsonify({"error": "SMTP kullanıcı adı gerekli"}), 400
+        try:
+            password_enc = encrypt_secret(password) if password else ""
+        except Exception:
+            password_enc = ""
+        now = iso(utcnow())
+        with closing(get_db()) as conn:
+            new_id = insert_returning_id(conn, """
+                INSERT INTO mail_smtp_configs
+                    (name, provider, host, port, username, password_enc,
+                     use_tls, daily_quota, active, notes, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """, (name, provider, host, port, username, password_enc,
+                  use_tls, daily_quota, notes, now, now))
+            conn.commit()
+            row = fetchone(conn, "SELECT * FROM mail_smtp_configs WHERE id = ?", (new_id,))
+        return jsonify({"smtp_config": _smtp_config_public(row)}), 201
+
+    @bp.route("/smtp-configs/<int:config_id>", methods=["PATCH"])
+    @mail_perm(*MAIL_SET)
+    def update_smtp_config(config_id):
+        from mail_tenant import encrypt_secret
+        data = request.get_json(silent=True) or {}
+        with closing(get_db()) as conn:
+            row = fetchone(conn, "SELECT * FROM mail_smtp_configs WHERE id = ?", (config_id,))
+            if not row:
+                return jsonify({"error": "Config bulunamadı"}), 404
+            row = dict(row)
+            name     = (data.get("name")     if "name"     in data else row.get("name")     or "").strip()
+            provider = (data.get("provider") if "provider" in data else row.get("provider") or "generic").strip()
+            host     = (data.get("host")     if "host"     in data else row.get("host")     or "").strip()
+            port     = int(data.get("port")  if "port"     in data else row.get("port")     or 465)
+            username = (data.get("username") if "username" in data else row.get("username") or "").strip()
+            use_tls  = 1 if (data.get("use_tls") if "use_tls" in data else row.get("use_tls", 1)) else 0
+            daily_quota = int(data.get("daily_quota") if "daily_quota" in data else row.get("daily_quota") or 50000)
+            active   = 1 if (data.get("active") if "active" in data else row.get("active", 1)) else 0
+            notes    = (data.get("notes") if "notes" in data else row.get("notes") or "").strip()
+            password_enc = row.get("password_enc") or ""
+            if "password" in data and data.get("password") not in (None, ""):
+                try:
+                    password_enc = encrypt_secret(str(data["password"]).strip())
+                except Exception:
+                    password_enc = ""
+            now = iso(utcnow())
+            execute(conn, """
+                UPDATE mail_smtp_configs SET
+                    name=?, provider=?, host=?, port=?, username=?, password_enc=?,
+                    use_tls=?, daily_quota=?, active=?, notes=?, updated_at=?
+                WHERE id=?
+            """, (name, provider, host, port, username, password_enc,
+                  use_tls, daily_quota, active, notes, now, config_id))
+            conn.commit()
+            row = fetchone(conn, "SELECT * FROM mail_smtp_configs WHERE id = ?", (config_id,))
+        return jsonify({"smtp_config": _smtp_config_public(row)})
+
+    @bp.route("/smtp-configs/<int:config_id>", methods=["DELETE"])
+    @mail_perm(*MAIL_SET)
+    def delete_smtp_config(config_id):
+        with closing(get_db()) as conn:
+            row = fetchone(conn, "SELECT id FROM mail_smtp_configs WHERE id = ?", (config_id,))
+            if not row:
+                return jsonify({"error": "Config bulunamadı"}), 404
+            # Bu config'e bağlı domain var mı?
+            bound = fetchone(conn, "SELECT id, domain FROM mail_domains WHERE smtp_config_id = ?", (config_id,))
+            if bound:
+                bound_d = dict(bound)
+                return jsonify({"error": f"Bu SMTP config'e bağlı domain var: {bound_d.get('domain')} — önce domain'den ayır."}), 409
+            execute(conn, "DELETE FROM mail_smtp_configs WHERE id = ?", (config_id,))
+            conn.commit()
+        return jsonify({"ok": True, "deleted_id": config_id})
+
+    @bp.route("/smtp-configs/<int:config_id>/test", methods=["POST"])
+    @mail_perm(*MAIL_SET)
+    def test_smtp_config(config_id):
+        """SMTP config'ini test et — bağlantı + test mail gönder."""
+        import smtplib
+        import ssl
+        from mail_tenant import decrypt_secret
+        data = request.get_json(silent=True) or {}
+        test_to = (data.get("to") or "").strip()
+        with closing(get_db()) as conn:
+            row = fetchone(conn, "SELECT * FROM mail_smtp_configs WHERE id = ?", (config_id,))
+            if not row:
+                return jsonify({"error": "Config bulunamadı"}), 404
+            row = dict(row)
+        host     = row.get("host") or ""
+        port     = int(row.get("port") or 465)
+        username = row.get("username") or ""
+        use_tls  = bool(row.get("use_tls", 1))
+        enc_pw   = row.get("password_enc") or ""
+        try:
+            password = decrypt_secret(enc_pw) if enc_pw else ""
+        except Exception:
+            password = ""
+        if not host or not username:
+            return jsonify({"error": "Host veya kullanıcı adı eksik"}), 400
+        try:
+            if use_tls:
+                ctx = ssl.create_default_context()
+                server = smtplib.SMTP_SSL(host, port, context=ctx, timeout=10)
+            else:
+                server = smtplib.SMTP(host, port, timeout=10)
+                server.starttls()
+            server.login(username, password)
+            conn_ok = True
+            conn_msg = f"✅ Bağlantı başarılı ({host}:{port})"
+            # Test mail gönder
+            if test_to and "@" in test_to:
+                from email.mime.text import MIMEText
+                msg = MIMEText("Bu bir Mikro Mail SMTP bağlantı testi mailidir.")
+                msg["Subject"] = "Mikro Mail — SMTP Test"
+                msg["From"]    = username
+                msg["To"]      = test_to
+                server.sendmail(username, [test_to], msg.as_string())
+                conn_msg += f" · Test mail gönderildi → {test_to}"
+            server.quit()
+        except Exception as e:
+            return jsonify({"ok": False, "error": str(e)}), 200
+        return jsonify({"ok": True, "message": conn_msg})
+
+    # ── Settings ──────────────────────────────────────────────────────────────
 
     @bp.route("/settings", methods=["GET"])
     @mail_perm(*MAIL_SET)

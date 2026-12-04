@@ -2838,11 +2838,7 @@ def fetch_audit_log(conn, limit=300, username=None):
     return fetchall(conn, "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (int(limit),))
 
 
-MAILING_SEED_DOMAINS = (
-    "vipozelileti.com",
-    "vippozelileti.com",
-    "vipppozelileti.com",
-)
+MAILING_SEED_DOMAINS = ()  # Domain'ler artık panelden manuel ekleniyor
 
 
 def get_mail_setting(conn, key, default=None):
@@ -2940,11 +2936,7 @@ def seed_mailing_defaults(conn):
         seed_makrobet_mail_templates(conn)
     except Exception as exc:
         print(f"⚠️  makrobet mail template seed: {exc}")
-    try:
-        from mail_template_seeds_bizzo import seed_bizzo_mail_templates
-        seed_bizzo_mail_templates(conn)
-    except Exception as exc:
-        print(f"⚠️  bizzo mail template seed: {exc}")
+    # Bizzo template seed kaldırıldı — Bizzo artık kullanılmıyor
     # Default IVR rule if none
     rule_count = scalar(conn, "SELECT COUNT(*) FROM mail_ivr_rules") or 0
     if not rule_count:
@@ -3457,6 +3449,82 @@ def migrate_mail_campaigns_pro(conn):
                 pass
     execute(conn, "CREATE INDEX IF NOT EXISTS idx_mail_contacts_tags ON mail_contacts(tags)")
     conn.commit()
+
+    # ── mail_smtp_configs tablosu (her SMTP profilini ayrı sakla) ─────────────
+    _ensure_mail_smtp_configs_table(conn)
+
+    # ── mail_domains yeni alanlar ─────────────────────────────────────────────
+    _ensure_mail_domains_new_cols(conn)
+
+
+def _ensure_mail_smtp_configs_table(conn):
+    """SMTP profil tablosu — birden fazla SMTP hesabı tanımlanabilir."""
+    if uses_postgres():
+        execute(conn, """
+            CREATE TABLE IF NOT EXISTS mail_smtp_configs (
+                id SERIAL PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'generic',
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 465,
+                username TEXT NOT NULL DEFAULT '',
+                password_enc TEXT NOT NULL DEFAULT '',
+                use_tls INTEGER NOT NULL DEFAULT 1,
+                daily_quota INTEGER NOT NULL DEFAULT 50000,
+                active INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+    else:
+        execute(conn, """
+            CREATE TABLE IF NOT EXISTS mail_smtp_configs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'generic',
+                host TEXT NOT NULL DEFAULT '',
+                port INTEGER NOT NULL DEFAULT 465,
+                username TEXT NOT NULL DEFAULT '',
+                password_enc TEXT NOT NULL DEFAULT '',
+                use_tls INTEGER NOT NULL DEFAULT 1,
+                daily_quota INTEGER NOT NULL DEFAULT 50000,
+                active INTEGER NOT NULL DEFAULT 1,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+    conn.commit()
+
+
+def _ensure_mail_domains_new_cols(conn):
+    """mail_domains tablosuna yeni alanlar ekle (migration safe)."""
+    new_cols = [
+        ("smtp_config_id",    "INTEGER"),
+        ("spf_ok",            "INTEGER NOT NULL DEFAULT 0"),
+        ("dkim_ok",           "INTEGER NOT NULL DEFAULT 0"),
+        ("dmarc_ok",          "INTEGER NOT NULL DEFAULT 0"),
+        ("dns_checked_at",    "TEXT NOT NULL DEFAULT ''"),
+        ("bounce_rate_7d",    "REAL NOT NULL DEFAULT 0.0"),
+        ("complaint_rate_7d", "REAL NOT NULL DEFAULT 0.0"),
+        ("health_score",      "INTEGER NOT NULL DEFAULT 0"),
+        ("tenant_id",         "INTEGER"),
+    ]
+    for col_name, col_def in new_cols:
+        dom_cols = _table_columns(conn, "mail_domains") or set()
+        if col_name in dom_cols:
+            continue
+        try:
+            execute(conn, f"ALTER TABLE mail_domains ADD COLUMN {col_name} {col_def}")
+            conn.commit()
+            print(f"✉️  mail_domains +{col_name}")
+        except Exception as exc:
+            print(f"⚠️  mail_domains ADD {col_name}: {exc}")
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
 
 def ensure_mail_import_jobs_table(conn):

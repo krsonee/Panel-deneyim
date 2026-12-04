@@ -413,7 +413,6 @@ def ensure_tenant_schema(conn) -> None:
     _ensure_mail_superadmin_from_env(conn, now)
 
     _strip_settings_permission_from_tenant_users(conn)
-    _repair_bizzo_template_ownership(conn)
 
 
 def _ensure_mail_superadmin_from_env(conn, now) -> None:

@@ -2732,14 +2732,6 @@
     }
   }
 
-  function bizzoLogoPreviewUrl() {
-    try {
-      return (window.location.origin || "") + "/m/assets/bizzo-logo.png?v=20260907a";
-    } catch (e) {
-      return "/m/assets/bizzo-logo.png?v=20260907a";
-    }
-  }
-
   function mailSpamTipBannerHtml() {
     var dest = "/m/ok/spam-degil";
     try { dest = (window.location.origin || "") + "/m/ok/spam-degil"; } catch (e) { /* ignore */ }
@@ -2779,7 +2771,7 @@
     var origin = "";
     try { origin = window.location.origin || ""; } catch (e0) { origin = ""; }
     s = s.replace(/__MAIL_LOGO__/g, mailLogoPreviewUrl());
-    s = s.replace(/__BIZZO_LOGO__/g, bizzoLogoPreviewUrl());
+    s = s.replace(/__BIZZO_LOGO__/g, ""); // Bizzo kaldırıldı
     s = s.replace(/__NOT_SPAM_URL__/g, (function () {
       try { return (window.location.origin || "") + "/m/ok/spam-degil"; } catch (e1) { return "/m/ok/spam-degil"; }
     })());
@@ -3705,10 +3697,16 @@
   }
 
   function mailLoadSettings() {
+    // Domains listesini de çek (settings ile paralel)
+    mailApi("/api/mailing/domains").then(function (res) {
+      if (!res || !res.ok) return;
+      mailDomains = res.data.domains || [];
+      renderDomainsTable(mailDomains);
+      renderSmtpConfigsTable(res.data.smtp_configs || []);
+    });
     return mailApi("/api/mailing/settings").then(function (res) {
       if (!res || !res.ok) return;
       var s = res.data.settings || {};
-      mailDomains = res.data.domains || [];
       document.getElementById("mail-set-mode").value = s.provider_mode || "stub";
       document.getElementById("mail-set-host").value = s.smtp_host || "";
       document.getElementById("mail-set-port").value = s.smtp_port || "465";
@@ -3733,7 +3731,6 @@
       setText("mail-set-webhook-masked", s.webhook_secret_masked || "—");
       setText("mail-set-pass-hint", s.smtp_password_set ? "Şifre kayıtlı (değiştirmek için yaz)" : "Şifre yok");
       updateProviderPill(s.provider_mode);
-      renderDomainsTable(mailDomains);
       var scrub = s.scrub || {};
       var elSmtp = document.getElementById("mail-scrub-smtp");
       if (elSmtp) elSmtp.checked = scrub.scrub_smtp_verify !== false && s.scrub_smtp_verify !== "0";
@@ -3777,30 +3774,121 @@
     });
   }
 
+  function mailDnsStatusBadges(d) {
+    var parts = [];
+    parts.push(d.spf_ok   ? '<span class="mm-badge mm-badge-ok" title="SPF kaydı doğrulandı">SPF ✓</span>'   : '<span class="mm-badge mm-badge-warn" title="SPF kaydı yok/doğrulanmadı">SPF —</span>');
+    parts.push(d.dkim_ok  ? '<span class="mm-badge mm-badge-ok" title="DKIM kaydı doğrulandı">DKIM ✓</span>' : '<span class="mm-badge mm-badge-warn" title="DKIM kaydı yok/doğrulanmadı">DKIM —</span>');
+    parts.push(d.dmarc_ok ? '<span class="mm-badge mm-badge-ok" title="DMARC kaydı doğrulandı">DMARC ✓</span>' : '<span class="mm-badge mm-badge-warn" title="DMARC kaydı yok/doğrulanmadı">DMARC —</span>');
+    return parts.join(" ");
+  }
+
+  function mailHealthBar(score) {
+    var pct = Math.max(0, Math.min(100, score || 0));
+    var color = pct >= 80 ? "#22c55e" : pct >= 50 ? "#f59e0b" : "#ef4444";
+    return '<div title="Sağlık skoru: ' + pct + '/100" style="display:flex;align-items:center;gap:6px;">' +
+      '<div style="width:60px;height:6px;background:#2a2a2a;border-radius:3px;overflow:hidden;">' +
+      '<div style="width:' + pct + '%;height:100%;background:' + color + ';"></div>' +
+      '</div><span style="font-size:11px;color:' + color + ';">' + pct + '</span></div>';
+  }
+
   function renderDomainsTable(domains) {
     var tbody = document.getElementById("mail-domains-table");
     if (!tbody) return;
-    if (!domains.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty">Domain yok</td></tr>';
+    if (!domains || !domains.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">Domain yok — sağ üstten ekle</td></tr>';
       return;
     }
     tbody.innerHTML = domains.map(function (d) {
       var from = (d.from_local || "noreply") + "@" + d.domain;
-      var ready = d.ready || d.smtp_password_set || d.dns_status === "ready";
-      var st = ready ? mmStatusBadge("active") : mmStatusBadge(d.status || "pending");
-      var dns = ready
-        ? ('<span class="mm-badge mm-badge-ok">ready</span> · <span class="mm-badge mm-badge-ok">SMTP</span>')
-        : (esc(d.dns_status || "unconfigured") + " · " + (d.smtp_password_set ? "SMTP ✓" : "SMTP yok"));
+      var st = mmStatusBadge(d.status || "pending");
+      var smtpBadge = d.smtp_config_id
+        ? '<span class="mm-badge mm-badge-ok" title="SMTP config atandı">SMTP ✓</span>'
+        : '<span class="mm-badge mm-badge-warn" title="SMTP config atanmadı">SMTP —</span>';
+      var bounce = parseFloat(d.bounce_rate_7d || 0).toFixed(1);
+      var bounceCls = bounce >= 5 ? "color:#ef4444;" : bounce >= 2 ? "color:#f59e0b;" : "color:#22c55e;";
+      var checkedAt = d.dns_checked_at ? fmtTime(d.dns_checked_at) : "Hiç kontrol edilmedi";
       return "<tr>" +
-        "<td>" + esc(d.domain) + "</td>" +
-        "<td>" + esc(d.from_name) + " &lt;" + esc(from) + "&gt;</td>" +
+        "<td><strong>" + esc(d.domain) + "</strong><br><small style='color:#888'>" + esc(from) + "</small></td>" +
         "<td>" + st + "</td>" +
-        "<td>" + dns + "</td>" +
-        "<td>" + esc(d.notes || (ready ? "Gönderime hazır" : "")) + "</td>" +
+        "<td>" + mailDnsStatusBadges(d) + " " + smtpBadge + "<br><small style='color:#666;font-size:10px'>" + esc(checkedAt) + "</small></td>" +
+        "<td>" + mailHealthBar(d.health_score) + "</td>" +
+        "<td style='" + bounceCls + "'>" + bounce + "%</td>" +
+        "<td>" + esc(d.notes || "") + "</td>" +
         '<td class="mm-actions-cell">' +
+          '<button class="mm-btn mm-btn-xs" onclick="mailCheckDomainDns(' + d.id + ')" title="DNS kontrol et" style="margin-right:4px">🔍 DNS</button>' +
           mmIconBtn("mail-edit-domain", "Domain düzenle", "edit", 'data-id="' + d.id + '"') +
+          ' <button class="mm-btn mm-btn-xs mm-btn-danger" onclick="mailDeleteDomain(' + d.id + ',\'' + esc(d.domain) + '\')" title="Domain sil" style="margin-left:4px">🗑</button>' +
         "</td></tr>";
     }).join("");
+  }
+
+  function renderSmtpConfigsTable(configs) {
+    var tbody = document.getElementById("mail-smtp-configs-table");
+    if (!tbody) return;
+    if (!configs || !configs.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">SMTP config yok — aşağıdan ekle</td></tr>';
+      return;
+    }
+    tbody.innerHTML = configs.map(function (c) {
+      var activeBadge = c.active ? '<span class="mm-badge mm-badge-ok">Aktif</span>' : '<span class="mm-badge mm-badge-off">Pasif</span>';
+      var providerLabel = { generic: "Generic SMTP", alibaba: "Alibaba DirectMail", ses: "Amazon SES" }[c.provider] || c.provider;
+      return "<tr>" +
+        "<td><strong>" + esc(c.name) + "</strong></td>" +
+        "<td>" + esc(providerLabel) + "</td>" +
+        "<td>" + esc(c.host || "") + ":" + (c.port || 465) + "<br><small style='color:#888'>" + esc(c.username || "") + "</small></td>" +
+        "<td>" + activeBadge + (c.password_set ? ' <span class="mm-badge mm-badge-ok">Şifre ✓</span>' : ' <span class="mm-badge mm-badge-warn">Şifre —</span>') + "</td>" +
+        '<td class="mm-actions-cell">' +
+          '<button class="mm-btn mm-btn-xs" onclick="mailTestSmtpConfig(' + c.id + ')" style="margin-right:4px">⚡ Test</button>' +
+          mmIconBtn("mail-edit-smtp-config", "SMTP config düzenle", "edit", 'data-id="' + c.id + '"') +
+          ' <button class="mm-btn mm-btn-xs mm-btn-danger" onclick="mailDeleteSmtpConfig(' + c.id + ',\'' + esc(c.name) + '\')" style="margin-left:4px">🗑</button>' +
+        "</td></tr>";
+    }).join("");
+  }
+
+  function mailCheckDomainDns(domainId) {
+    mailToast("DNS kontrol ediliyor…");
+    mailApi("/api/mailing/domains/" + domainId + "/check-dns", { method: "POST" })
+      .then(function (res) {
+        if (!res || !res.ok) { mailToast((res && res.data && res.data.error) || "DNS kontrol başarısız"); return; }
+        var d = res.data;
+        var spf   = d.spf_ok   ? "✅ SPF"   : "❌ SPF (" + (d.spf_detail   || "bulunamadı") + ")";
+        var dkim  = d.dkim_ok  ? "✅ DKIM"  : "❌ DKIM (" + (d.dkim_detail  || "bulunamadı") + ")";
+        var dmarc = d.dmarc_ok ? "✅ DMARC" : "❌ DMARC (" + (d.dmarc_detail || "bulunamadı") + ")";
+        mailToast(spf + " · " + dkim + " · " + dmarc, 6000);
+        mailLoadSettings();
+      });
+  }
+
+  function mailDeleteDomain(domainId, domainName) {
+    if (!confirm("'" + domainName + "' adlı domain silinsin mi? Bu işlem geri alınamaz.")) return;
+    mailApi("/api/mailing/domains/" + domainId, { method: "DELETE" })
+      .then(function (res) {
+        if (!res || !res.ok) { mailToast((res && res.data && res.data.error) || "Silinemedi"); return; }
+        mailToast("Domain silindi: " + domainName);
+        mailLoadSettings();
+      });
+  }
+
+  function mailTestSmtpConfig(configId) {
+    var testTo = prompt("Test maili gönderilsin mi? (Alıcı adresi girin, boş bırakın sadece bağlantı test edilsin)");
+    if (testTo === null) return;
+    mailToast("SMTP test ediliyor…");
+    mailApi("/api/mailing/smtp-configs/" + configId + "/test", { method: "POST", body: { to: testTo } })
+      .then(function (res) {
+        if (!res) { mailToast("Test başarısız"); return; }
+        if (res.data && res.data.ok) mailToast(res.data.message || "✅ Bağlantı başarılı");
+        else mailToast("❌ " + ((res.data && res.data.error) || "Bağlantı başarısız"), 7000);
+      });
+  }
+
+  function mailDeleteSmtpConfig(configId, name) {
+    if (!confirm("'" + name + "' SMTP config silinsin mi?")) return;
+    mailApi("/api/mailing/smtp-configs/" + configId, { method: "DELETE" })
+      .then(function (res) {
+        if (!res || !res.ok) { mailToast((res && res.data && res.data.error) || "Silinemedi"); return; }
+        mailToast("SMTP config silindi: " + name);
+        mailLoadSettings();
+      });
   }
 
   function bindEvents() {
@@ -4495,30 +4583,57 @@
       var editD = e.target.closest(".mail-edit-domain");
       if (editD) {
         var did = Number(editD.getAttribute("data-id"));
-        var d = mailDomains.find(function (x) { return x.id === did; });
+        var d = (mailDomains || []).find(function (x) { return x.id === did; });
         if (!d) return;
-        var fromName = prompt("From adı", d.from_name || d.domain || "");
-        if (fromName === null) return;
-        var fromLocal = prompt("From local (örn. info)", d.from_local || "info");
-        if (fromLocal === null) return;
-        var smtpHint = d.smtp_password_set
-          ? "DirectMail SMTP şifresi (boş = değiştirme)"
-          : "DirectMail SMTP şifresi (info@" + d.domain + " için zorunlu)";
-        var smtpPw = prompt(smtpHint, "");
-        if (smtpPw === null) return;
-        var body = { from_name: fromName, from_local: fromLocal, status: "active", dns_status: "verified" };
-        if ((smtpPw || "").trim()) body.smtp_password = smtpPw.trim();
-        mailApi("/api/mailing/domains/" + did, {
-          method: "PATCH",
-          body: body
-        }).then(function (res) {
-          if (!res || !res.ok) {
-            mailToast((res && res.data && res.data.error) || "Domain kaydedilemedi");
-            return;
-          }
-          mailToast("Domain güncellendi");
-          mailLoadSettings();
+        // SMTP config seçeneklerini doldur
+        var smtpSel = document.getElementById("mail-new-domain-smtp");
+        if (smtpSel) {
+          mailApi("/api/mailing/smtp-configs").then(function (r) {
+            if (!r || !r.ok) return;
+            var opts = '<option value="">— Seç —</option>';
+            (r.data.smtp_configs || []).forEach(function (c) { opts += '<option value="' + c.id + '">' + esc(c.name) + '</option>'; });
+            smtpSel.innerHTML = opts;
+            if (d.smtp_config_id) smtpSel.value = d.smtp_config_id;
+          });
+        }
+        var fw = document.getElementById("mail-domain-form-wrap");
+        if (fw) {
+          document.getElementById("mail-new-domain").value = d.domain || "";
+          document.getElementById("mail-new-domain").disabled = true;
+          document.getElementById("mail-new-domain-from-name").value = d.from_name || "";
+          document.getElementById("mail-new-domain-from-local").value = d.from_local || "noreply";
+          document.getElementById("mail-new-domain-notes").value = d.notes || "";
+          fw.dataset.editId = did;
+          fw.style.display = "";
+          fw.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        return;
+      }
+
+      var editSmtp = e.target.closest(".mail-edit-smtp-config");
+      if (editSmtp) {
+        var cid = Number(editSmtp.getAttribute("data-id"));
+        mailApi("/api/mailing/smtp-configs").then(function (r) {
+          if (!r || !r.ok) return;
+          var c = (r.data.smtp_configs || []).find(function (x) { return x.id === cid; });
+          if (!c) return;
+          var fw = document.getElementById("mail-smtp-config-form-wrap");
+          if (!fw) return;
+          document.getElementById("mail-smtp-config-id").value = c.id;
+          document.getElementById("mail-smtp-cfg-name").value = c.name || "";
+          document.getElementById("mail-smtp-cfg-provider").value = c.provider || "generic";
+          document.getElementById("mail-smtp-cfg-host").value = c.host || "";
+          document.getElementById("mail-smtp-cfg-port").value = c.port || 465;
+          document.getElementById("mail-smtp-cfg-user").value = c.username || "";
+          document.getElementById("mail-smtp-cfg-pass").value = "";
+          document.getElementById("mail-smtp-cfg-quota").value = c.daily_quota || 50000;
+          document.getElementById("mail-smtp-cfg-tls").checked = !!c.use_tls;
+          document.getElementById("mail-smtp-cfg-notes").value = c.notes || "";
+          document.getElementById("mail-smtp-config-form-title").textContent = "SMTP Profili Düzenle: " + c.name;
+          fw.style.display = "";
+          fw.scrollIntoView({ behavior: "smooth", block: "nearest" });
         });
+        return;
       }
     });
 
@@ -5400,6 +5515,117 @@
       }).then(function (res) {
         if (!res || !res.ok) { mailToast("Yenilenemedi"); return; }
         mailToast("Secret yenilendi");
+        mailLoadSettings();
+      });
+    });
+
+    // ── SMTP Config Form ──────────────────────────────────────────────────
+    bindClick("mail-btn-add-smtp-config", function () {
+      var fw = document.getElementById("mail-smtp-config-form-wrap");
+      if (!fw) return;
+      document.getElementById("mail-smtp-config-id").value = "";
+      document.getElementById("mail-smtp-cfg-name").value = "";
+      document.getElementById("mail-smtp-cfg-provider").value = "generic";
+      document.getElementById("mail-smtp-cfg-host").value = "";
+      document.getElementById("mail-smtp-cfg-port").value = "465";
+      document.getElementById("mail-smtp-cfg-user").value = "";
+      document.getElementById("mail-smtp-cfg-pass").value = "";
+      document.getElementById("mail-smtp-cfg-quota").value = "50000";
+      document.getElementById("mail-smtp-cfg-tls").checked = true;
+      document.getElementById("mail-smtp-cfg-notes").value = "";
+      document.getElementById("mail-smtp-config-form-title").textContent = "Yeni SMTP Profili";
+      fw.style.display = "";
+      fw.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+
+    bindClick("mail-btn-cancel-smtp-config", function () {
+      var fw = document.getElementById("mail-smtp-config-form-wrap");
+      if (fw) fw.style.display = "none";
+    });
+
+    bindClick("mail-btn-save-smtp-config", function () {
+      var configId = (document.getElementById("mail-smtp-config-id") || {}).value || "";
+      var body = {
+        name:        ((document.getElementById("mail-smtp-cfg-name")  || {}).value || "").trim(),
+        provider:    ((document.getElementById("mail-smtp-cfg-provider") || {}).value || "generic"),
+        host:        ((document.getElementById("mail-smtp-cfg-host")  || {}).value || "").trim(),
+        port:        parseInt(((document.getElementById("mail-smtp-cfg-port") || {}).value || "") || "465"),
+        username:    ((document.getElementById("mail-smtp-cfg-user")  || {}).value || "").trim(),
+        use_tls:     !!(document.getElementById("mail-smtp-cfg-tls") || {}).checked,
+        daily_quota: parseInt(((document.getElementById("mail-smtp-cfg-quota") || {}).value || "") || "50000"),
+        notes:       ((document.getElementById("mail-smtp-cfg-notes") || {}).value || "").trim(),
+      };
+      var pw = ((document.getElementById("mail-smtp-cfg-pass") || {}).value || "").trim();
+      if (pw) body.password = pw;
+      if (!body.name) { mailToast("Profil adı gerekli"); return; }
+      if (!body.host) { mailToast("SMTP host gerekli"); return; }
+      if (!body.username) { mailToast("Kullanıcı adı gerekli"); return; }
+      var method = configId ? "PATCH" : "POST";
+      var url = "/api/mailing/smtp-configs" + (configId ? "/" + configId : "");
+      mailToast("Kaydediliyor…");
+      mailApi(url, { method: method, body: body }).then(function (res) {
+        if (!res || !res.ok) { mailToast((res && res.data && res.data.error) || "Kaydedilemedi"); return; }
+        mailToast("SMTP profili kaydedildi ✅");
+        var fw = document.getElementById("mail-smtp-config-form-wrap");
+        if (fw) fw.style.display = "none";
+        mailLoadSettings();
+      });
+    });
+
+    // ── Domain Form ───────────────────────────────────────────────────────
+    bindClick("mail-btn-add-domain", function () {
+      var fw = document.getElementById("mail-domain-form-wrap");
+      if (!fw) return;
+      delete fw.dataset.editId;
+      var inp = document.getElementById("mail-new-domain");
+      if (inp) { inp.value = ""; inp.disabled = false; }
+      document.getElementById("mail-new-domain-from-name").value = "VIP Özel İleti";
+      document.getElementById("mail-new-domain-from-local").value = "noreply";
+      document.getElementById("mail-new-domain-notes").value = "";
+      // SMTP config seçeneklerini doldur
+      var smtpSel = document.getElementById("mail-new-domain-smtp");
+      if (smtpSel) {
+        mailApi("/api/mailing/smtp-configs").then(function (r) {
+          if (!r || !r.ok) return;
+          var opts = '<option value="">— Seç —</option>';
+          (r.data.smtp_configs || []).forEach(function (c) { opts += '<option value="' + c.id + '">' + esc(c.name) + '</option>'; });
+          smtpSel.innerHTML = opts;
+        });
+      }
+      fw.style.display = "";
+      fw.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+
+    bindClick("mail-btn-cancel-domain", function () {
+      var fw = document.getElementById("mail-domain-form-wrap");
+      if (fw) { fw.style.display = "none"; delete fw.dataset.editId; }
+      var inp = document.getElementById("mail-new-domain");
+      if (inp) inp.disabled = false;
+    });
+
+    bindClick("mail-btn-save-domain", function () {
+      var fw = document.getElementById("mail-domain-form-wrap");
+      var editId = fw && fw.dataset.editId ? Number(fw.dataset.editId) : null;
+      var body = {
+        domain:       ((document.getElementById("mail-new-domain") || {}).value || "").trim().toLowerCase(),
+        from_name:    ((document.getElementById("mail-new-domain-from-name") || {}).value || "VIP Özel İleti").trim(),
+        from_local:   ((document.getElementById("mail-new-domain-from-local") || {}).value || "noreply").trim(),
+        notes:        ((document.getElementById("mail-new-domain-notes") || {}).value || "").trim(),
+        smtp_config_id: parseInt(((document.getElementById("mail-new-domain-smtp") || {}).value || "") || "") || null,
+      };
+      if (!editId && (!body.domain || body.domain.indexOf(".") < 0)) {
+        mailToast("Geçerli domain giriniz (örn: makrobet.com)"); return;
+      }
+      var method = editId ? "PATCH" : "POST";
+      var url = "/api/mailing/domains" + (editId ? "/" + editId : "");
+      if (editId) { delete body.domain; body.status = "active"; }
+      mailToast("Kaydediliyor…");
+      mailApi(url, { method: method, body: body }).then(function (res) {
+        if (!res || !res.ok) { mailToast((res && res.data && res.data.error) || "Kaydedilemedi"); return; }
+        mailToast(editId ? "Domain güncellendi ✅" : "Domain eklendi ✅ — DNS Kontrol Et butonuna bas");
+        if (fw) { fw.style.display = "none"; delete fw.dataset.editId; }
+        var inp = document.getElementById("mail-new-domain");
+        if (inp) inp.disabled = false;
         mailLoadSettings();
       });
     });
