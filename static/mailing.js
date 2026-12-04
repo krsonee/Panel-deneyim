@@ -2903,6 +2903,7 @@
     var legacy = [];
     var neu = [];
     (domains || []).forEach(function (d) {
+      if ((d.purpose || "bulk") === "tx") return;
       if ((d.warmup_cohort || "new") === "legacy") legacy.push(d);
       else neu.push(d);
     });
@@ -3104,7 +3105,8 @@
       fillSelect(document.getElementById("mail-camp-tpl"), mailTemplates, "id", labelTpl, "Şablon seç");
       fillDomainSelectGrouped(document.getElementById("mail-camp-domain"), mailDomains);
       fillSelect(document.getElementById("mail-ivr-tpl"), mailTemplates, "id", labelTpl, "Şablon seç");
-      fillSelect(document.getElementById("mail-ivr-domain"), mailDomains, "id", labelDom, "Domain seç");
+      var bulkOnly = (mailDomains || []).filter(function (d) { return (d.purpose || "bulk") !== "tx"; });
+      fillSelect(document.getElementById("mail-ivr-domain"), bulkOnly, "id", labelDom, "Domain seç");
       refreshAccountQuota();
       refreshDomainCapacity();
     });
@@ -3823,7 +3825,10 @@
     }
     tbody.innerHTML = domains.map(function (d) {
       var from = (d.from_local || "noreply") + "@" + d.domain;
-      var st = mmStatusBadge(d.status || "pending");
+      var purposeBadge = (d.purpose || "bulk") === "tx"
+        ? ' <span class="mm-badge mm-badge-info">OTP</span>'
+        : "";
+      var st = mmStatusBadge(d.status || "pending") + purposeBadge;
       var smtpBadge = d.smtp_config_id
         ? '<span class="mm-badge mm-badge-ok" title="SMTP config atandı">SMTP ✓</span>'
         : '<span class="mm-badge mm-badge-warn" title="SMTP config atanmadı">SMTP —</span>';
@@ -4634,6 +4639,8 @@
           document.getElementById("mail-new-domain-from-name").value = d.from_name || "";
           document.getElementById("mail-new-domain-from-local").value = d.from_local || "noreply";
           document.getElementById("mail-new-domain-notes").value = d.notes || "";
+          var pur = document.querySelector('input[name="mail-new-domain-purpose"][value="' + ((d.purpose || "bulk") === "tx" ? "tx" : "bulk") + '"]');
+          if (pur) pur.checked = true;
           fw.dataset.editId = did;
           fw.style.display = "";
           fw.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -5642,6 +5649,8 @@
       document.getElementById("mail-new-domain-from-name").value = "VIP Özel İleti";
       document.getElementById("mail-new-domain-from-local").value = "noreply";
       document.getElementById("mail-new-domain-notes").value = "";
+      var purBulk = document.querySelector('input[name="mail-new-domain-purpose"][value="bulk"]');
+      if (purBulk) purBulk.checked = true;
       // SMTP config seçeneklerini doldur
       var smtpSel = document.getElementById("mail-new-domain-smtp");
       if (smtpSel) {
@@ -5672,6 +5681,7 @@
         from_local:   ((document.getElementById("mail-new-domain-from-local") || {}).value || "noreply").trim(),
         notes:        ((document.getElementById("mail-new-domain-notes") || {}).value || "").trim(),
         smtp_config_id: parseInt(((document.getElementById("mail-new-domain-smtp") || {}).value || "") || "") || null,
+        purpose: ((document.querySelector('input[name="mail-new-domain-purpose"]:checked') || {}).value) || "bulk",
       };
       if (!editId && (!body.domain || body.domain.indexOf(".") < 0)) {
         mailToast("Geçerli domain giriniz (örn: makrobet.com)"); return;

@@ -6531,8 +6531,11 @@ def create_mailing_blueprint(permission_required):
                     domain_id = int(domain_id)
                 except (TypeError, ValueError):
                     return jsonify({"error": "Geçersiz domain."}), 400
-                if not fetchone(conn, "SELECT id FROM mail_domains WHERE id = ?", (domain_id,)):
+                dom_row = fetchone(conn, "SELECT id, purpose FROM mail_domains WHERE id = ?", (domain_id,))
+                if not dom_row:
                     return jsonify({"error": "Domain bulunamadı."}), 404
+                if (dict(dom_row).get("purpose") or "bulk").strip().lower() == "tx":
+                    return jsonify({"error": "Bu domain OTP. Toplu kampanyada kullanılamaz."}), 400
                 try:
                     from mail_tenant import assert_tenant_domain
                     if _tid:
@@ -8135,6 +8138,7 @@ def create_mailing_blueprint(permission_required):
         d.setdefault("complaint_rate_7d", 0.0)
         d.setdefault("health_score", 0)
         d.setdefault("smtp_config_id", None)
+        d.setdefault("purpose", "bulk")
         return d
 
     def _smtp_config_public(row):
@@ -8245,6 +8249,21 @@ def create_mailing_blueprint(permission_required):
                 tid = dict(makro).get("id") if makro else None
             if tid:
                 allocate_domain(conn, int(new_id), int(tid))
+            purpose = (data.get("purpose") or "bulk").strip().lower()
+            if purpose not in ("bulk", "tx"):
+                purpose = "bulk"
+            try:
+                if purpose == "tx":
+                    from mail_tx import TX_DAILY_CAP
+                    execute(
+                        conn,
+                        "UPDATE mail_domains SET purpose = ?, daily_cap = ? WHERE id = ?",
+                        (purpose, TX_DAILY_CAP, new_id),
+                    )
+                else:
+                    execute(conn, "UPDATE mail_domains SET purpose = 'bulk' WHERE id = ?", (new_id,))
+            except Exception as pur_exc:
+                print(f"⚠️  domain purpose: {pur_exc}")
             conn.commit()
             row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (new_id,))
         return jsonify({"domain": _domain_public(row)}), 201
@@ -8495,6 +8514,22 @@ def create_mailing_blueprint(permission_required):
                         (smtp_config_id, domain_id))
             except Exception:
                 pass
+            purpose = (data.get("purpose") if "purpose" in data else row.get("purpose") or "bulk")
+            purpose = str(purpose or "bulk").strip().lower()
+            if purpose not in ("bulk", "tx"):
+                purpose = "bulk"
+            try:
+                if purpose == "tx":
+                    from mail_tx import TX_DAILY_CAP
+                    execute(
+                        conn,
+                        "UPDATE mail_domains SET purpose = ?, daily_cap = ? WHERE id = ?",
+                        (purpose, TX_DAILY_CAP, domain_id),
+                    )
+                else:
+                    execute(conn, "UPDATE mail_domains SET purpose = 'bulk' WHERE id = ?", (domain_id,))
+            except Exception as pur_exc:
+                print(f"⚠️  domain purpose update: {pur_exc}")
             try:
                 execute(
                     conn,

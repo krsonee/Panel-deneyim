@@ -267,7 +267,8 @@ def enforce_constrained_caps(conn) -> int:
             conn,
             """
             SELECT id, daily_cap, hourly_cap, created_at,
-                   LOWER(COALESCE(warm_status, 'cold')) AS st
+                   LOWER(COALESCE(warm_status, 'cold')) AS st,
+                   LOWER(COALESCE(purpose, 'bulk')) AS purpose
             FROM mail_domains
             """,
         ) or []
@@ -277,6 +278,18 @@ def enforce_constrained_caps(conn) -> int:
                 continue
             cap = int(row_get(r, "daily_cap") or 0)
             hourly = int(row_get(r, "hourly_cap") or 0)
+            if (row_get(r, "purpose") or "bulk").strip().lower() == "tx":
+                from mail_tx import TX_DAILY_CAP
+                new_cap = TX_DAILY_CAP
+                new_hour = max(60, TX_DAILY_CAP // 4)
+                if new_cap != cap or new_hour != hourly:
+                    execute(
+                        conn,
+                        "UPDATE mail_domains SET daily_cap = ?, hourly_cap = ? WHERE id = ?",
+                        (int(new_cap), int(new_hour), int(r["id"])),
+                    )
+                    n += 1
+                continue
             target = ramp_daily_cap(_domain_age_day(row_get(r, "created_at")))
             if st == "warm":
                 new_cap = min(ACCOUNT_DAILY_CAP, max(cap, target))

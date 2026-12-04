@@ -55,6 +55,7 @@ def _tick_warm_domains(conn):
         """
         SELECT id, warm_day, daily_cap, hourly_cap FROM mail_domains
         WHERE COALESCE(warm_status, 'cold') = 'warming'
+          AND LOWER(COALESCE(purpose, 'bulk')) <> 'tx'
         ORDER BY id ASC LIMIT 50
         """,
     ) or []

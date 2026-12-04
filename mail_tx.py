@@ -23,6 +23,8 @@ TX_KEY_SETTING = "tx_api_key"
 TX_CHANNEL = "tx"
 TX_HOUR_LIMIT = 6
 TX_DAY_LIMIT = 15
+# OTP kendi tavanı. Toplu ısının 100→20.000 rampasına girmez.
+TX_DAILY_CAP = 2000
 
 TX_TYPES = (
     {
@@ -212,11 +214,13 @@ def _fill(text: str, fields: dict) -> str:
 
 
 def _pick_domain_id(conn) -> int | None:
+    """Sadece purpose=tx. Toplu domaine asla düşmez."""
     row = fetchone(
         conn,
         """
         SELECT id FROM mail_domains
         WHERE smtp_config_id IS NOT NULL
+          AND LOWER(COALESCE(purpose, 'bulk')) = 'tx'
           AND LOWER(COALESCE(status, '')) = 'active'
           AND LOWER(COALESCE(warm_status, '')) NOT IN ('paused', 'burned')
         ORDER BY id ASC
@@ -290,7 +294,7 @@ def send_transactional(
         return {"ok": False, "error": limited}
     domain_id = _pick_domain_id(conn)
     if not domain_id:
-        return {"ok": False, "error": "Aktif gönderen domain yok."}
+        return {"ok": False, "error": "OTP domaini yok. Domain eklerken türü OTP seç. Toplu domain kullanılmaz."}
     fields = {
         "name": _esc(name or "Üye", 80) or "Üye",
         "email": _esc(to_email, 180),

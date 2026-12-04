@@ -107,6 +107,8 @@ def _pool_domains(conn, tenant_id: int | None) -> list[dict]:
         d = dict(r)
         if not domain_has_smtp(d):
             continue
+        if (d.get("purpose") or "bulk").strip().lower() == "tx":
+            continue
         out.append(d)
     return out
 
@@ -206,6 +208,8 @@ def tenant_domain_capacity_snapshot(conn, tenant_id: int | None) -> dict:
     except Exception:
         day_label = "bugün"
     for d in allocated:
+        if (d.get("purpose") or "bulk").strip().lower() == "tx":
+            continue
         did = int(d["id"])
         stt = stats_by.get(did) or {}
         sent = int(stt.get("used") or 0)

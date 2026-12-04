@@ -285,6 +285,8 @@ def ensure_tenant_schema(conn) -> None:
         ("platform_owned", "INTEGER NOT NULL DEFAULT 1"),
         # legacy = mevcut ısınmış havuz; new = yeni eklenen ısıtma domainleri
         ("warmup_cohort", "TEXT NOT NULL DEFAULT 'new'"),
+        # bulk = toplu kampanya, tx = sadece OTP / işlem maili
+        ("purpose", "TEXT NOT NULL DEFAULT 'bulk'"),
         # Otomatik pause'un NEDENİ (bounce_rate=... / fail_rate=... vb.) —
         # önceden sadece server log'una yazılıyordu, panelde hiç görünmüyordu;
         # bir domain paused olduğunda kullanıcı NEDEN olduğunu göremiyordu.

@@ -848,7 +848,7 @@
     <section class="card" style="margin-bottom:1rem;">
       <div class="card-head"><span>Site anahtarı</span></div>
       <div class="card-body">
-        <p class="hint" style="margin:0 0 0.6rem;">Hoş geldin, üyelik onayı, şifremi unuttum ve şifre değişti mailleri kampanyadan ayrı gider. Günlük toplu tavan bunları kesmez. Site bu adresi çağırır: <code>POST /api/mailing/tx/send</code> başlık <code>X-Tx-Key</code>.</p>
+        <p class="hint" style="margin:0 0 0.6rem;">Bu mailler yalnız OTP domaininden gider. Toplu kampanya o domaine girmez, OTP de toplu domaine düşmez. Domain eklerken türü <strong>OTP</strong> seç. Site: <code>POST /api/mailing/tx/send</code> başlık <code>X-Tx-Key</code>.</p>
         <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;">
           <input type="text" id="mail-tx-key" readonly style="flex:1;min-width:220px;">
           <button type="button" class="btn btn-sm" id="mail-tx-copy">Kopyala</button>
@@ -1262,6 +1262,14 @@
           <div>
             <label class="field-label">From Kullanıcısı</label>
             <input type="text" id="mail-new-domain-from-local" placeholder="noreply" style="width:100%">
+          </div>
+          <div style="grid-column:1/-1;">
+            <label class="field-label">Tür</label>
+            <div style="display:flex;gap:1rem;margin-top:0.3rem;">
+              <label class="mm-radio"><input type="radio" name="mail-new-domain-purpose" value="bulk" checked> Toplu gönderim</label>
+              <label class="mm-radio"><input type="radio" name="mail-new-domain-purpose" value="tx"> OTP (üyelik / şifre)</label>
+            </div>
+            <p class="hint" style="margin:0.35rem 0 0;">OTP domaini kampanya listesine girmez. Alkanka’yı buradan OTP olarak ekle.</p>
           </div>
         </div>
         <div style="margin-bottom:0.6rem;">

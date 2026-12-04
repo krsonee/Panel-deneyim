@@ -366,8 +366,6 @@ def deliver_mail(
     try:
         from mail_domain_health import domain_is_send_blocked
         blocked, block_reason = domain_is_send_blocked(conn, domain_id)
-        if is_tx and blocked and "daily_cap" in (block_reason or ""):
-            blocked = False
         if blocked:
             send_id = insert_returning_id(
                 conn,
