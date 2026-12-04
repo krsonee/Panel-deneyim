@@ -545,6 +545,8 @@ def domain_has_smtp(row) -> bool:
     if not row:
         return False
     d = dict(row) if not isinstance(row, dict) else row
+    if d.get("smtp_config_id"):
+        return True
     plain = str(d.get("smtp_password") or "").strip()
     enc = str(d.get("smtp_password_enc") or "").strip()
     if plain and not plain.startswith("enc:v1:"):
@@ -563,8 +565,7 @@ def heal_ready_domains(conn) -> int:
     rows = fetchall(
         conn,
         """
-        SELECT id, domain, from_local, status, dns_status, notes,
-               smtp_password, smtp_password_enc
+        SELECT *
         FROM mail_domains
         """,
     ) or []

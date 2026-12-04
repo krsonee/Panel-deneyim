@@ -7890,6 +7890,11 @@ def create_mailing_blueprint(permission_required):
             existing = fetchone(conn, "SELECT id FROM mail_domains WHERE domain = ?", (domain_raw,))
             if existing:
                 return jsonify({"error": f"Bu domain zaten kayıtlı: {domain_raw}"}), 409
+            if smtp_config_id:
+                prof = fetchone(conn, "SELECT username FROM mail_smtp_configs WHERE id = ?", (smtp_config_id,))
+                prof_user = ((dict(prof).get("username") if prof else "") or "").strip().lower()
+                if prof_user.endswith("@" + domain_raw):
+                    from_local = prof_user.split("@", 1)[0]
             new_id = insert_returning_id(
                 conn,
                 """
@@ -7899,8 +7904,16 @@ def create_mailing_blueprint(permission_required):
                      bounce_rate_7d, complaint_rate_7d, health_score, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '', 0.0, 0.0, 0, ?)
                 """,
-                (domain_raw, "pending", from_name, from_local, "unconfigured", notes, smtp_config_id, now),
+                (domain_raw, "active" if smtp_config_id else "pending", from_name, from_local,
+                 "unconfigured", notes, smtp_config_id, now),
             )
+            from mail_tenant import allocate_domain, current_tenant_id
+            tid = current_tenant_id()
+            if not tid:
+                makro = fetchone(conn, "SELECT id FROM mail_tenants WHERE slug = ?", ("makro",))
+                tid = dict(makro).get("id") if makro else None
+            if tid:
+                allocate_domain(conn, int(new_id), int(tid))
             conn.commit()
             row = fetchone(conn, "SELECT * FROM mail_domains WHERE id = ?", (new_id,))
         return jsonify({"domain": _domain_public(row)}), 201
@@ -8309,13 +8322,18 @@ def create_mailing_blueprint(permission_required):
             password = ""
         if not host or not username:
             return jsonify({"error": "Host veya kullanıcı adı eksik"}), 400
+        if not password:
+            return jsonify({"ok": False, "error": "Bu profilde şifre kayıtlı değil — Düzenle'den şifreyi gir."}), 200
         try:
-            if use_tls:
-                ctx = ssl.create_default_context()
-                server = smtplib.SMTP_SSL(host, port, context=ctx, timeout=10)
+            ctx = ssl.create_default_context()
+            if port == 465:
+                server = smtplib.SMTP_SSL(host, port, context=ctx, timeout=15)
             else:
-                server = smtplib.SMTP(host, port, timeout=10)
-                server.starttls()
+                server = smtplib.SMTP(host, port, timeout=15)
+                server.ehlo()
+                if use_tls:
+                    server.starttls(context=ctx)
+                    server.ehlo()
             server.login(username, password)
             conn_ok = True
             conn_msg = f"✅ Bağlantı başarılı ({host}:{port})"

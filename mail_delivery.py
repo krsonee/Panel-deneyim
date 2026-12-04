@@ -73,6 +73,44 @@ def _resolve_domain_smtp_password(row) -> str:
     return ""
 
 
+def _domain_smtp_profile(conn, domain_id):
+    """Domaine bağlı aktif SMTP profili (host/port/user/şifre) — yoksa None."""
+    if not domain_id:
+        return None
+    try:
+        drow = fetchone(conn, "SELECT smtp_config_id FROM mail_domains WHERE id = ?", (domain_id,))
+        cid = row_get(drow, "smtp_config_id") if drow else None
+        if not cid:
+            return None
+        crow = fetchone(conn, "SELECT * FROM mail_smtp_configs WHERE id = ? AND active = 1", (cid,))
+    except Exception:
+        safe_rollback(conn)
+        return None
+    if not crow:
+        return None
+    c = dict(crow)
+    password = ""
+    enc = (c.get("password_enc") or "").strip()
+    if enc:
+        try:
+            from mail_tenant import decrypt_secret
+
+            password = (decrypt_secret(enc) or "").strip()
+        except Exception:
+            password = ""
+    host = (c.get("host") or "").strip()
+    username = (c.get("username") or "").strip().lower()
+    if not host or not username or not password:
+        return None
+    return {
+        "host": host,
+        "port": int(c.get("port") or 465),
+        "username": username,
+        "password": password,
+        "provider": (c.get("provider") or "generic").strip().lower(),
+    }
+
+
 def _smtp_send(
     *,
     host,
@@ -486,10 +524,14 @@ def deliver_mail(
             safe_rollback(conn)
         return send_id, "simulated", ""
 
+    profile = _domain_smtp_profile(conn, domain_id)
     host = (get_mail_setting(conn, "smtp_host", "") or "").strip()
     port = (get_mail_setting(conn, "smtp_port", "465") or "465").strip()
     settings_user = (get_mail_setting(conn, "smtp_user", "") or "").strip()
     settings_password = (get_mail_setting(conn, "smtp_password", "") or "").strip()
+    if profile:
+        host = profile["host"]
+        port = str(profile["port"])
     if not host:
         execute(
             conn,
@@ -529,7 +571,14 @@ def deliver_mail(
     from_dom = from_email_l.split("@")[-1] if "@" in from_email_l else ""
     settings_dom = settings_user.split("@")[-1] if "@" in settings_user else ""
 
-    if domain_smtp_pw:
+    if profile:
+        user = profile["username"]
+        password = profile["password"]
+        # Alibaba ve çoğu sağlayıcı AUTH user == MAIL FROM ister
+        from_email = user if "@" in user else from_email_l
+        from_email_l = from_email.lower()
+        auth_source = "profile"
+    elif domain_smtp_pw:
         user = from_email_l
         password = domain_smtp_pw
         from_email = from_email_l
@@ -594,7 +643,9 @@ def deliver_mail(
 
     # Yanlış bölge host’u 535 verebiliyor — sırayla dene
     host_list = []
-    for h in (host,) + _ALI_SMTP_HOSTS:
+    # Alibaba dışı profilde şifreyi Alibaba hostlarına deneme
+    fallback_hosts = () if (profile and profile["provider"] != "alibaba") else _ALI_SMTP_HOSTS
+    for h in (host,) + fallback_hosts:
         h = (h or "").strip()
         if h and h not in host_list:
             host_list.append(h)
