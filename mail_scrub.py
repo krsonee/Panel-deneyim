@@ -422,6 +422,125 @@ def has_mx_cached(conn, domain: str, ttl_hours: int = 168, local_cache: dict | N
     return found
 
 
+def _mx_state_dns(domain: str) -> str:
+    """yes | no | unknown. Timeout ve belirsiz DNS hatası unknown — gönderimi kesmez."""
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not domain:
+        return "no"
+    try:
+        import dns.resolver  # type: ignore
+
+        try:
+            answers = dns.resolver.resolve(domain, "MX")
+            if list(answers):
+                return "yes"
+        except dns.resolver.NXDOMAIN:
+            return "no"
+        except dns.resolver.NoAnswer:
+            pass
+        except Exception:
+            return "unknown"
+    except Exception:
+        return "unknown"
+    try:
+        infos = socket.getaddrinfo(domain, 25, type=socket.SOCK_STREAM)
+        if infos:
+            return "yes"
+    except socket.gaierror:
+        return "no"
+    except Exception:
+        return "unknown"
+    return "no"
+
+
+def _mx_state_cached(conn, domain: str, local_cache: dict | None = None) -> str:
+    """MX kararı. Dış transaction'ı rollback etmez — kampanya kaydı bozulmasın."""
+    domain = (domain or "").strip().lower().rstrip(".")
+    if not domain:
+        return "no"
+    if local_cache is not None and domain in local_cache:
+        return local_cache[domain]
+
+    state = None
+    if conn is not None:
+        try:
+            execute(conn, "SAVEPOINT sp_mx_read")
+            row = fetchone(
+                conn,
+                "SELECT has_mx, checked_at FROM mail_mx_cache WHERE domain = ?",
+                (domain,),
+            )
+            execute(conn, "RELEASE SAVEPOINT sp_mx_read")
+            if row is not None:
+                try:
+                    from datetime import datetime, timedelta
+
+                    checked_dt = datetime.fromisoformat(str(row["checked_at"]).replace("Z", "+00:00"))
+                    if utcnow() - checked_dt.replace(tzinfo=None) < timedelta(hours=168):
+                        state = "yes" if row["has_mx"] else "no"
+                except Exception:
+                    state = None
+        except Exception:
+            with suppress(Exception):
+                execute(conn, "ROLLBACK TO SAVEPOINT sp_mx_read")
+
+    if state is None:
+        state = _mx_state_dns(domain)
+        if conn is not None and state in ("yes", "no"):
+            now = iso(utcnow())
+            has = 1 if state == "yes" else 0
+            try:
+                execute(conn, "SAVEPOINT sp_mx_write")
+                if uses_postgres():
+                    execute(
+                        conn,
+                        """
+                        INSERT INTO mail_mx_cache (domain, has_mx, checked_at) VALUES (?, ?, ?)
+                        ON CONFLICT (domain) DO UPDATE SET has_mx = EXCLUDED.has_mx, checked_at = EXCLUDED.checked_at
+                        """,
+                        (domain, has, now),
+                    )
+                else:
+                    execute(
+                        conn,
+                        "INSERT OR REPLACE INTO mail_mx_cache (domain, has_mx, checked_at) VALUES (?, ?, ?)",
+                        (domain, has, now),
+                    )
+                execute(conn, "RELEASE SAVEPOINT sp_mx_write")
+            except Exception:
+                with suppress(Exception):
+                    execute(conn, "ROLLBACK TO SAVEPOINT sp_mx_write")
+
+    if local_cache is not None and state in ("yes", "no"):
+        local_cache[domain] = state
+    return state
+
+
+def campaign_address_verdict(conn, email: str, local_mx_cache: dict | None = None) -> dict:
+    """Gönderimden hemen önce. ok=False olan adres SMTP'ye çıkmaz.
+
+    DNS belirsizse (timeout) ok=True — geçici ağ hatası temiz listeyi başarısız yapmasın.
+    """
+    raw = (email or "").strip().lower()
+    if not raw or not EMAIL_RE.match(raw) or ".." in raw or raw.startswith(".") or raw.endswith("."):
+        return {"email": raw[:180], "ok": False, "status": "invalid", "reason": "Bozuk yazım"}
+    if any(ord(ch) > 127 for ch in raw):
+        return {"email": raw[:180], "ok": False, "status": "invalid", "reason": "Türkçe veya özel karakter"}
+
+    local, _, domain = raw.partition("@")
+    if not local or not domain or "." not in domain:
+        return {"email": raw[:180], "ok": False, "status": "invalid", "reason": "Bozuk yazım"}
+    if domain in DISPOSABLE_DOMAINS:
+        return {"email": raw, "ok": False, "status": "disposable", "reason": "Tek kullanımlık mail sitesi"}
+    if local.lower() in ROLE_LOCALS:
+        return {"email": raw, "ok": False, "status": "role", "reason": "Görev adresi (info, admin, noreply)"}
+
+    state = _mx_state_cached(conn, domain, local_cache=local_mx_cache)
+    if state == "no":
+        return {"email": raw, "ok": False, "status": "invalid", "reason": "Mail sunucusu yok"}
+    return {"email": raw, "ok": True, "status": "mx_ok", "reason": ""}
+
+
 def verify_email_fast(conn, email: str, local_mx_cache: dict | None = None) -> dict:
     """Insert-ÖNCESİ hızlı süzgeç: syntax + disposable + role + MX-var-mı.
     SMTP RCPT probe YOK (dakikada ~30 adres hızıyla sınırlı, büyük dosyalarda

@@ -734,12 +734,12 @@
           <div style="grid-column:1/-1;">
             <label>Alıcı kaynağı</label>
             <div style="display:flex;flex-wrap:wrap;gap:0.85rem;margin-top:0.35rem;">
-              <label class="mm-radio"><input type="radio" name="mail-camp-recipient-mode" value="tag" checked> Etiket</label>
+              <label class="mm-radio"><input type="radio" name="mail-camp-recipient-mode" value="manual" checked> Adres yapıştır</label>
+              <label class="mm-radio"><input type="radio" name="mail-camp-recipient-mode" value="tag"> Etiket</label>
               <label class="mm-radio"><input type="radio" name="mail-camp-recipient-mode" value="selected"> Seçili kontaklar</label>
-              <label class="mm-radio"><input type="radio" name="mail-camp-recipient-mode" value="manual"> Elle e-posta</label>
             </div>
           </div>
-          <div id="mail-camp-mode-tag" style="grid-column:1/-1;">
+          <div id="mail-camp-mode-tag" hidden style="grid-column:1/-1;">
             <label>Hedef etiket(ler) — birden fazla seçilebilir (birleşim / OR)</label>
             <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin:0.35rem 0 0.45rem;">
               <button type="button" class="btn btn-sm" id="mail-camp-tag-all">Tümünü seç</button>
@@ -769,9 +769,10 @@
           <div id="mail-camp-mode-selected" hidden style="grid-column:1/-1;">
             <p class="hint" id="mail-camp-selected-hint" style="margin:0;">Mail Rehber’de kişi seçip «Seçilileri kampanyaya» de — veya burada bekleyen seçim yok.</p>
           </div>
-          <div id="mail-camp-mode-manual" hidden style="grid-column:1/-1;">
-            <label>E-posta listesi (tekli / çoklu)</label>
-            <textarea id="mail-camp-manual-emails" rows="4" placeholder="ornek@mail.com&#10;iki@mail.com, uc@mail.com"></textarea>
+          <div id="mail-camp-mode-manual" style="grid-column:1/-1;">
+            <label>E-posta listesi</label>
+            <textarea id="mail-camp-manual-emails" rows="8" placeholder="Her satıra bir adres: ornek@firma.com&#10;Virgülle de ayırabilirsin"></textarea>
+            <p class="hint" id="mail-manual-count" style="margin:0.4rem 0 0;">Adres yapıştır. Gönder’e basınca bozuklar Alibaba’ya gitmez, raporda Başarısız yazar. Temizler gider.</p>
           </div>
           <div><label>Maks alıcı</label><input type="number" id="mail-camp-max" min="1" placeholder="örn. 150000 — boş = hepsi"></div>
           <div><label>Saatlik hız (mail/dk)</label><input type="number" id="mail-camp-rate" min="1" max="6000" value="120" title="SMTP için önerilen 60–180"></div>

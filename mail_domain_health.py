@@ -80,6 +80,9 @@ def _domain_send_stats(conn, domain_id: int, *, hours: int = WINDOW_HOURS) -> di
         st = (row_get(r, "st") or "").strip().lower()
         err = row_get(r, "err") or ""
         real_st = (row_get(r, "real_st") or "").strip().lower()
+        # Gönderilmeden elenen adres (Temizlik:) domain başarısızlığı değildir.
+        if err.startswith("temizlik:"):
+            continue
         if st not in ("sent", "simulated", "bounced", "failed"):
             continue
         total += 1

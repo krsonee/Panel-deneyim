@@ -295,6 +295,49 @@ def deliver_mail(
     if not to_email:
         return None, "failed", "Alıcı e-posta yok"
 
+    # Bozuk adres SMTP'ye çıkmasın. Belirsiz DNS gönderimi kesmez.
+    try:
+        from mail_scrub import campaign_address_verdict
+        verdict = campaign_address_verdict(conn, to_email)
+    except Exception as verdict_exc:
+        print(f"⚠️  pre-send check: {verdict_exc}")
+        verdict = {"ok": True}
+    if verdict and not verdict.get("ok"):
+        reason = "Temizlik: " + (verdict.get("reason") or "adres uygun değil")
+        send_id = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                (verdict.get("email") or to_email)[:180], to_phone or "", subject or "",
+                "failed", "", reason, None, None, None, now,
+            ),
+        )
+        if contact_id and verdict.get("status"):
+            try:
+                execute(
+                    conn,
+                    """
+                    UPDATE mail_contacts
+                    SET verify_status = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (verdict.get("status"), now, int(contact_id)),
+                )
+            except Exception:
+                pass
+        try:
+            conn.commit()
+        except Exception:
+            safe_rollback(conn)
+        return send_id, "failed", reason
+
     if is_suppressed(conn, to_email):
         send_id = insert_returning_id(
             conn,

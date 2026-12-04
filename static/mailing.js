@@ -117,9 +117,17 @@
     var s = String(status || "").toLowerCase();
     var label = status || "—";
     var cls = "mm-badge-muted";
-    if (s === "simulated") {
+    if (s === "simulated" || s === "simüle") {
       cls = "mm-badge-warn";
       label = "Simüle (SMTP yok)";
+    } else if (s === "başarısız") {
+      cls = "mm-badge-danger";
+      label = "Başarısız";
+    } else if (s === "gönderildi") {
+      cls = "mm-badge-ok";
+      label = "Gönderildi";
+    } else if (s === "kuyrukta" || s === "atlandı" || s === "gidiyor") {
+      cls = "mm-badge-warn";
     } else if (s === "active" || s === "warm" || s === "done" || s === "sent" || s === "ok" || s === "valid" || s === "tamam") {
       cls = "mm-badge-ok";
     } else if (s === "cold") cls = "mm-badge-info";
@@ -3235,7 +3243,7 @@
     return '<div class="mail-camp-progress">' +
       '<div class="mail-camp-progress-bar"><div class="mail-camp-progress-fill" style="width:' + pct + '%"></div></div>' +
       '<div class="mail-camp-progress-meta">' + fmtNum(sent) + " gönderildi" +
-        (failed ? (" · " + fmtNum(failed) + " hata") : "") +
+        (failed ? (" · " + fmtNum(failed) + " başarısız") : "") +
         (skipped ? (" · " + fmtNum(skipped) + " atlandı") : "") +
         (total ? (" / " + fmtNum(total)) : "") +
         " · %" + pct +
@@ -3399,8 +3407,20 @@
       var tags = (r.tags || []).map(function (t) {
         return '<span class="tag">' + esc(t) + "</span>";
       }).join(" ") || '<span class="muted">—</span>';
-      var st = r.send_status || r.recipient_status || "—";
+      var stRaw = String(r.recipient_status || r.send_status || "").toLowerCase();
+      var stMap = {
+        failed: "Başarısız",
+        sent: "Gönderildi",
+        simulated: "Simüle",
+        pending: "Kuyrukta",
+        sending: "Gidiyor",
+        skipped: "Atlandı",
+        queued: "Kuyrukta",
+        bounced: "Bounce"
+      };
+      var st = stMap[stRaw] || r.send_status || r.recipient_status || "—";
       var sendErr = (r.send_error || "").trim();
+      if (sendErr.indexOf("Temizlik: ") === 0) sendErr = sendErr.slice(10);
       var eng = [];
       if (r.opened_at) eng.push("açıldı");
       if (r.clicked_at) eng.push("tıkladı");
@@ -4832,6 +4852,23 @@
     });
     mailSyncCampWhenUI();
 
+    var manualBox = document.getElementById("mail-camp-manual-emails");
+    if (manualBox) {
+      manualBox.addEventListener("input", function () {
+        var hint = document.getElementById("mail-manual-count");
+        if (!hint) return;
+        var uniq = {};
+        String(manualBox.value || "").split(/[\s,;]+/).forEach(function (p) {
+          p = (p || "").trim().toLowerCase();
+          if (p) uniq[p] = true;
+        });
+        var n = Object.keys(uniq).length;
+        hint.textContent = n
+          ? (fmtNum(n) + " adres. Gönder’e basınca bozuklar Alibaba’ya gitmez, raporda Başarısız yazar. Temizler gider.")
+          : "Adres yapıştır. Gönder’e basınca bozuklar Alibaba’ya gitmez, raporda Başarısız yazar. Temizler gider.";
+      });
+    }
+
     var campTagList = document.getElementById("mail-camp-tag-list");
     if (campTagList) {
       campTagList.addEventListener("change", function (e) {
@@ -4975,15 +5012,22 @@
               mailLoadCampaigns();
               return;
             }
-            mailToast(qRes.data.message || ("Kampanya #" + campId + " hazır"));
+            var pre = "";
+            if (camp.clean_count != null || camp.rejected_count) {
+              pre = fmtNum(camp.clean_count || 0) + " temiz gidecek";
+              if (camp.rejected_count) pre += " · " + fmtNum(camp.rejected_count) + " bozuk başarısız";
+              if (camp.skipped_precheck) pre += " · " + fmtNum(camp.skipped_precheck) + " atlandı";
+              pre += " — ";
+            }
+            mailToast(pre + (qRes.data.message || ("Kampanya #" + campId + " hazır")));
             refreshAccountQuota();
             mailWriteCampSelectedIds([]);
             mailWriteCampPickSource("");
             campForm.reset();
             document.getElementById("mail-camp-exclude-sent").checked = true;
             document.getElementById("mail-camp-rate").value = "120";
-            var modeTag = document.querySelector('input[name="mail-camp-recipient-mode"][value="tag"]');
-            if (modeTag) modeTag.checked = true;
+            var modeManual = document.querySelector('input[name="mail-camp-recipient-mode"][value="manual"]');
+            if (modeManual) modeManual.checked = true;
             var whenNow = document.querySelector('input[name="mail-camp-when"][value="now"]');
             if (whenNow) whenNow.checked = true;
             mailSyncCampRecipientModeUI();
@@ -5033,6 +5077,11 @@
           var breakdown = res.data.tag_breakdown || [];
           var manualN = res.data.manual_selected || 0;
           var approxBit = res.data.approx ? " (yaklaşık)" : "";
+          if (res.data.manual_rejected != null) {
+            hint.innerHTML = "Temiz: <strong>" + fmtNum(total || 0) + "</strong> gidecek · bozuk: <strong>" +
+              fmtNum(res.data.manual_rejected || 0) + "</strong> raporda Başarısız, gönderilmez";
+            return;
+          }
           var html = totalUnknown
             ? "Filtreye uyan: <strong>?</strong> (sayı zaman aşımı — gönderimde daha önce gidenler yine düşer)"
             : ("Filtreye uyan: <strong>" + fmtNum(total) + "</strong>" + approxBit + " kişi");

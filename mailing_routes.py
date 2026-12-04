@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 import urllib.parse
-from contextlib import closing
+from contextlib import closing, suppress
 
 from flask import Blueprint, jsonify, redirect, request, send_file
 
@@ -1726,6 +1726,241 @@ def _ensure_contacts_from_emails(conn, emails, now, tenant_id=None):
     return ids
 
 
+MANUAL_EMAIL_CAP = 20000
+
+
+def _manual_email_tokens(emails):
+    seen = set()
+    out = []
+    for raw in emails or []:
+        em = (raw or "").strip().lower()
+        if not em or em in seen:
+            continue
+        seen.add(em)
+        out.append(em[:180])
+    return out
+
+
+def _upsert_campaign_contact(conn, email, verify_status, now, tenant_id=None):
+    """Elle yapıştırılan adresi kontağa yaz. verify_status gerçek kontrol sonucudur."""
+    from database import _table_columns
+
+    cols = _table_columns(conn, "mail_contacts") or set()
+    has_verify = "verify_status" in cols
+    has_tenant = "tenant_id" in cols
+    tid = int(tenant_id) if tenant_id else (1 if has_tenant else None)
+    if has_tenant:
+        row = fetchone(
+            conn,
+            "SELECT id, unsubscribed FROM mail_contacts WHERE LOWER(email) = ? AND tenant_id = ?",
+            (email, tid),
+        )
+    else:
+        row = fetchone(
+            conn,
+            "SELECT id, unsubscribed FROM mail_contacts WHERE LOWER(email) = ?",
+            (email,),
+        )
+    if row:
+        cid = int(row["id"])
+        if has_verify and verify_status:
+            if verify_status == "mx_ok":
+                execute(
+                    conn,
+                    """
+                    UPDATE mail_contacts
+                    SET verify_status = CASE
+                        WHEN COALESCE(verify_status, '') = 'valid' THEN verify_status
+                        ELSE 'mx_ok'
+                    END,
+                    updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (now, cid),
+                )
+            else:
+                execute(
+                    conn,
+                    "UPDATE mail_contacts SET verify_status = ?, updated_at = ? WHERE id = ?",
+                    (verify_status, now, cid),
+                )
+        return cid, int(row["unsubscribed"] or 0)
+
+    if has_verify and has_tenant:
+        insert_sql = """
+            INSERT INTO mail_contacts
+            (email, name, tags, source, unsubscribed, notes, verify_status, created_at, updated_at, tenant_id)
+            VALUES (?, '', '[]', 'manual_campaign', 0, '', ?, ?, ?, ?)
+            """
+        insert_params = (email, verify_status or "", now, now, tid)
+    elif has_verify:
+        insert_sql = """
+            INSERT INTO mail_contacts
+            (email, name, tags, source, unsubscribed, notes, verify_status, created_at, updated_at)
+            VALUES (?, '', '[]', 'manual_campaign', 0, '', ?, ?, ?)
+            """
+        insert_params = (email, verify_status or "", now, now)
+    elif has_tenant:
+        insert_sql = """
+            INSERT INTO mail_contacts
+            (email, name, tags, source, unsubscribed, notes, created_at, updated_at, tenant_id)
+            VALUES (?, '', '[]', 'manual_campaign', 0, '', ?, ?, ?)
+            """
+        insert_params = (email, now, now, tid)
+    else:
+        insert_sql = """
+            INSERT INTO mail_contacts
+            (email, name, tags, source, unsubscribed, notes, created_at, updated_at)
+            VALUES (?, '', '[]', 'manual_campaign', 0, '', ?, ?)
+            """
+        insert_params = (email, now, now)
+    sp = "sp_manual_contact"
+    cid = None
+    try:
+        execute(conn, f"SAVEPOINT {sp}")
+        cid = insert_returning_id(conn, insert_sql, insert_params)
+        execute(conn, f"RELEASE SAVEPOINT {sp}")
+    except Exception as exc:
+        print(f"⚠️  manual contact insert ({email}): {exc}")
+        with suppress(Exception):
+            execute(conn, f"ROLLBACK TO SAVEPOINT {sp}")
+        fallback = fetchone(
+            conn,
+            "SELECT id FROM mail_contacts WHERE LOWER(email) = ? ORDER BY id ASC",
+            (email,),
+        )
+        cid = int(fallback["id"]) if fallback else None
+    return (int(cid) if cid else None), 0
+
+
+def _insert_closed_recipient(conn, campaign_id, contact_id, email, status, error, now):
+    """SMTP'ye çıkmayan alıcı: raporda görünsün, domain sağlığına yazılmasın (domain_id boş)."""
+    send_status = "failed" if status == "failed" else "skipped"
+    send_id = insert_returning_id(
+        conn,
+        """
+        INSERT INTO mail_sends (
+            channel, campaign_id, contact_id, template_id, domain_id,
+            to_email, to_phone, subject, status, provider_msg_id, error,
+            opened_at, clicked_at, sent_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            "bulk", campaign_id, contact_id, None, None,
+            email, "", "", send_status, "", error, None, None, None, now,
+        ),
+    )
+    if uses_postgres():
+        execute(
+            conn,
+            """
+            INSERT INTO mail_campaign_recipients
+            (campaign_id, contact_id, status, send_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (campaign_id, contact_id) DO NOTHING
+            """,
+            (campaign_id, contact_id, status, send_id, now),
+        )
+    else:
+        execute(
+            conn,
+            """
+            INSERT OR IGNORE INTO mail_campaign_recipients
+            (campaign_id, contact_id, status, send_id, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (campaign_id, contact_id, status, send_id, now),
+        )
+
+
+def _contact_blocked_from_pool(conn, contact_id):
+    """Daha önce gitmiş veya başka kampanyada bekliyor mu?"""
+    sql = f"""
+        SELECT 1 FROM mail_contacts
+        WHERE id = ?
+          AND NOT (({_not_previously_mailed_sql()}) AND ({_in_flight_recipient_sql()}))
+    """
+    try:
+        execute(conn, "SAVEPOINT sp_pool_block")
+        hit = fetchone(conn, sql, (int(contact_id),))
+        execute(conn, "RELEASE SAVEPOINT sp_pool_block")
+        return bool(hit)
+    except Exception:
+        with suppress(Exception):
+            execute(conn, "ROLLBACK TO SAVEPOINT sp_pool_block")
+        return False
+
+
+def _attach_classified_manual_emails(
+    conn, campaign_id, tokens, now, *, exclude_previously_sent, tenant_id=None,
+):
+    """Yapıştırılan her adresi kaydet. Bozuk = failed, temiz = pending. SMTP yok."""
+    from mail_scrub import campaign_address_verdict
+
+    if len(tokens) > MANUAL_EMAIL_CAP:
+        raise ValueError(
+            f"{MANUAL_EMAIL_CAP:,} adresden fazlası için CSV yükle, sonra etiketle gönder.".replace(",", ".")
+        )
+    mx_cache = {}
+    pending_ids = []
+    for email in tokens:
+        verdict = campaign_address_verdict(conn, email, local_mx_cache=mx_cache)
+        stored_email = (verdict.get("email") or email)[:180]
+        cid, unsub = _upsert_campaign_contact(
+            conn, stored_email, verdict.get("status") or "", now, tenant_id=tenant_id,
+        )
+        if not cid:
+            continue
+        if not verdict.get("ok"):
+            reason = "Temizlik: " + (verdict.get("reason") or "adres uygun değil")
+            _insert_closed_recipient(conn, campaign_id, cid, stored_email, "failed", reason, now)
+            continue
+        if unsub:
+            _insert_closed_recipient(
+                conn, campaign_id, cid, stored_email, "skipped",
+                "Abonelikten çıkmış — gönderilmedi", now,
+            )
+            continue
+        suppressed = False
+        try:
+            execute(conn, "SAVEPOINT sp_sup_one")
+            suppressed = bool(fetchone(
+                conn, "SELECT email FROM mail_suppressions WHERE email = ?", (stored_email,),
+            ))
+            execute(conn, "RELEASE SAVEPOINT sp_sup_one")
+        except Exception:
+            with suppress(Exception):
+                execute(conn, "ROLLBACK TO SAVEPOINT sp_sup_one")
+        if suppressed:
+            _insert_closed_recipient(
+                conn, campaign_id, cid, stored_email, "skipped",
+                "Engel listesinde — gönderilmedi", now,
+            )
+            continue
+        if exclude_previously_sent and _contact_blocked_from_pool(conn, cid):
+            _insert_closed_recipient(
+                conn, campaign_id, cid, stored_email, "skipped",
+                "Daha önce gönderildi veya başka kampanyada bekliyor", now,
+            )
+            continue
+        pending_ids.append(cid)
+    if pending_ids:
+        _insert_campaign_recipient_ids(conn, campaign_id, pending_ids, now)
+    try:
+        from mail_campaign_worker import reconcile_campaign_counts
+        reconcile_campaign_counts(conn, campaign_id)
+    except Exception as exc:
+        print(f"⚠️  manual reconcile: {exc}")
+    try:
+        return int(scalar(
+            conn,
+            "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ?",
+            (campaign_id,),
+        ) or 0)
+    except Exception:
+        return len(pending_ids)
+
+
 def _attach_campaign_recipients(
     conn, campaign_id, *, tag_filter, max_recipients, exclude_previously_sent, now,
     only_verified=False, contact_ids=None, emails=None, tenant_id=None,
@@ -1744,9 +1979,12 @@ def _attach_campaign_recipients(
     emails = list(emails or [])
 
     if emails:
-        contact_ids = _ensure_contacts_from_emails(conn, emails, now, tenant_id=tenant_id) + contact_ids
-        # Elle girilen adresler bilinçli test — verified filtresi uygulama
-        only_verified = False
+        tokens = _manual_email_tokens(emails)
+        return _attach_classified_manual_emails(
+            conn, campaign_id, tokens, now,
+            exclude_previously_sent=exclude_previously_sent,
+            tenant_id=tenant_id,
+        )
 
     merged = []
     seen = set()
@@ -6408,6 +6646,12 @@ def create_mailing_blueprint(permission_required):
                     emails=emails if recipient_mode == "manual" else None,
                     tenant_id=_tid,
                 )
+            except ValueError as ve:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                return jsonify({"error": str(ve)}), 400
             except Exception as attach_exc:
                 print(f"⚠️  campaign attach: {attach_exc}")
                 try:
@@ -6461,6 +6705,22 @@ def create_mailing_blueprint(permission_required):
             out["recipient_count"] = attached
             out["tag_breakdown"] = tag_breakdown
             out["tag_filters"] = _parse_tag_filter_list(tag_filter)
+            if recipient_mode == "manual":
+                out["clean_count"] = int(scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'pending'",
+                    (cid,),
+                ) or 0)
+                out["rejected_count"] = int(scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'failed'",
+                    (cid,),
+                ) or 0)
+                out["skipped_precheck"] = int(scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'skipped'",
+                    (cid,),
+                ) or 0)
         return jsonify({"campaign": out}), 201
 
     @bp.route("/campaigns/exclusion-breakdown", methods=["GET"])
@@ -6633,6 +6893,7 @@ def create_mailing_blueprint(permission_required):
             max_recipients = None
         tag_breakdown = []
         custom_exempt = []
+        manual_rejected = None
         with closing(get_db()) as conn:
             from mail_scrub import scrub_settings as _scrub_settings
             scrub_cfg = _scrub_settings(conn)
@@ -6651,7 +6912,28 @@ def create_mailing_blueprint(permission_required):
             except Exception:
                 _tid = None
             if recipient_mode == "manual":
-                total = len(emails)
+                from mail_scrub import campaign_address_verdict
+                raw_manual = data.get("manual_emails") or data.get("emails") or ""
+                if isinstance(raw_manual, list):
+                    raw_tokens = [str(x) for x in raw_manual]
+                else:
+                    raw_tokens = re.split(r"[\s,;]+", str(raw_manual or ""))
+                tokens = _manual_email_tokens(raw_tokens)
+                if len(tokens) > MANUAL_EMAIL_CAP:
+                    return jsonify({
+                        "error": f"{MANUAL_EMAIL_CAP:,} adresden fazlası için CSV yükle.".replace(",", "."),
+                    }), 400
+                mx_cache = {}
+                clean_n = 0
+                rejected_n = 0
+                for em in tokens:
+                    v = campaign_address_verdict(conn, em, local_mx_cache=mx_cache)
+                    if v.get("ok"):
+                        clean_n += 1
+                    else:
+                        rejected_n += 1
+                total = clean_n
+                manual_rejected = rejected_n
                 approx = False
             elif recipient_mode == "selected":
                 filtered = _filter_sendable_contact_ids(
@@ -6792,6 +7074,7 @@ def create_mailing_blueprint(permission_required):
             "manual_selected": mixed_selected if recipient_mode == "tag" else (
                 len(contact_ids) if recipient_mode == "selected" else 0
             ),
+            "manual_rejected": manual_rejected,
         })
 
     @bp.route("/campaigns/<int:campaign_id>", methods=["PATCH"])
@@ -6920,6 +7203,38 @@ def create_mailing_blueprint(permission_required):
                 (campaign_id,),
             ) or 0
             if pending <= 0:
+                failed_n = int(scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'failed'",
+                    (campaign_id,),
+                ) or 0)
+                skipped_n = int(scalar(
+                    conn,
+                    "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'skipped'",
+                    (campaign_id,),
+                ) or 0)
+                if failed_n or skipped_n:
+                    from mail_campaign_worker import reconcile_campaign_counts
+                    reconcile_campaign_counts(conn, campaign_id)
+                    execute(
+                        conn,
+                        """
+                        UPDATE mail_campaigns
+                        SET status = 'done', finished_at = ?, updated_at = ?, error = ''
+                        WHERE id = ?
+                        """,
+                        (now, now, campaign_id),
+                    )
+                    conn.commit()
+                    return jsonify({
+                        "ok": True,
+                        "status": "done",
+                        "pending": 0,
+                        "message": (
+                            f"Temiz alıcı yok. {failed_n} bozuk adres raporda Başarısız, "
+                            f"{skipped_n} atlandı. Hiçbiri gönderilmedi."
+                        ),
+                    })
                 return jsonify({"error": "Gönderilecek alıcı yok. Kampanyayı yeniden oluşturun."}), 400
             if not fetchone(conn, "SELECT id FROM mail_templates WHERE id = ?", (camp["template_id"],)):
                 return jsonify({"error": "Şablon bulunamadı."}), 400
@@ -7196,9 +7511,20 @@ def create_mailing_blueprint(permission_required):
                 return jsonify({"error": f"Retry için uygun değil: {camp['status']}"}), 400
             failed_n = scalar(
                 conn,
-                "SELECT COUNT(*) FROM mail_campaign_recipients WHERE campaign_id = ? AND status = 'failed'",
+                """
+                SELECT COUNT(*) FROM mail_campaign_recipients r
+                WHERE r.campaign_id = ? AND r.status = 'failed'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mail_sends s
+                    WHERE s.id = r.send_id AND s.error LIKE 'Temizlik:%'
+                  )
+                """,
                 (campaign_id,),
             ) or 0
+            if int(failed_n) <= 0:
+                return jsonify({
+                    "error": "Yeniden denenecek gönderim hatası yok. Bozuk adresler temizlikten elendi, tekrar kuyruğa alınmaz.",
+                }), 400
             try:
                 from mail_account_quota import can_queue
                 ok_q, q_err, q_snap = can_queue(conn, int(failed_n))
@@ -7237,6 +7563,11 @@ def create_mailing_blueprint(permission_required):
                 """
                 UPDATE mail_campaign_recipients SET status = 'pending', send_id = NULL
                 WHERE campaign_id = ? AND status = 'failed'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM mail_sends s
+                    WHERE s.id = mail_campaign_recipients.send_id
+                      AND s.error LIKE 'Temizlik:%'
+                  )
                 """,
                 (campaign_id,),
             )
