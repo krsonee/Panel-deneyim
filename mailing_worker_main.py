@@ -58,9 +58,10 @@ def _tick_warm_domains(conn):
         ORDER BY id ASC LIMIT 50
         """,
     ) or []
+    from mail_warmup_program import ramp_daily_cap
     for r in rows:
         day = int(r["warm_day"] or 0) + 1
-        new_cap = min(600, 40 + day * 12)
+        new_cap = ramp_daily_cap(day)
         execute(
             conn,
             "UPDATE mail_domains SET warm_day = ?, daily_cap = ? WHERE id = ?",

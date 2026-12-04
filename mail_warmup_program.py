@@ -27,8 +27,12 @@ TOTAL_DAYS = 30
 # Tek ısıtma programına (bir cohort track'ine) alınabilecek üst sınır — önceden
 # 20'ye SESSİZCE kırpılıyordu (bkz. start_program/patch_program eski hali).
 MAX_WARMUP_DOMAINS = 300
-# Isınan domaine 3240 yazılmasın (26.08 Gmail 4.7.28). warm olunca program cap'i geçerli.
-WARMING_HARD_MAX = 600
+# Hesap tavanı. Günlük sayı bunun üstüne yazılmaz.
+# Eski 600 tavanı yeni domaini 40–600 bandına kilitliyordu.
+WARMING_HARD_MAX = 20000
+# Oluşturulduğu günden itibaren domain başına günlük tavan.
+# 40 gönderimin ertesi günü 300; yaklaşık 2 günde bir katlanır; 12. gün hesap tavanı.
+RAMP_DAILY_CAPS = (100, 300, 600, 1000, 1600, 2500, 4000, 6000, 8500, 12000, 16000, 20000)
 CLAMP_SETTING = "warmup_safety_clamp_v3"
 # Operatör günü: Türkiye gece yarısı (00:00) sonrası yeni checklist
 OP_TZ = ZoneInfo("Europe/Istanbul") if ZoneInfo else timezone.utc
@@ -82,6 +86,13 @@ def _today_str() -> str:
     return datetime.now(OP_TZ).date().isoformat()
 
 
+def ramp_daily_cap(day: int) -> int:
+    """Isınma günü 1 = ilk gün. 12. günden sonra Alibaba hesap tavanı."""
+    steps = RAMP_DAILY_CAPS
+    idx = max(0, min(int(day or 1) - 1, len(steps) - 1))
+    return int(steps[idx])
+
+
 def day_plan(day: int, *, cohort: str = COHORT_LEGACY) -> dict:
     """Gün 1–30 için hedef + görev listesi + domain başına önerilen gönderim.
 
@@ -92,33 +103,28 @@ def day_plan(day: int, *, cohort: str = COHORT_LEGACY) -> dict:
     cohort = COHORT_NEW if str(cohort or "").strip().lower() == COHORT_NEW else COHORT_LEGACY
 
     if cohort == COHORT_NEW:
-        if d <= 5:
-            per = 8 + (d - 1) * 4  # 8…24
+        per = ramp_daily_cap(d)
+        if d <= 2:
             band = "seed"
             tasks = ["list_scrub", "list_dedupe", "test_send", "spam_check", "bulk_send", "cap_apply"]
-        elif d <= 12:
-            per = 30 + (d - 6) * 8  # 30…78
+        elif d <= 5:
             band = "early"
             tasks = ["list_dedupe", "test_send", "bulk_send", "spam_check", "metrics_review", "cap_apply"]
-        elif d <= 20:
-            per = 90 + (d - 13) * 12  # 90…174
+        elif d <= 8:
             band = "ramp"
             tasks = ["list_scrub", "bulk_send", "spam_check", "metrics_review", "reply_monitor", "cap_apply"]
-        elif d <= 26:
-            per = 190 + (d - 21) * 20  # 190…290
+        elif d <= 11:
             band = "scale"
             tasks = ["list_dedupe", "bulk_send", "metrics_review", "spam_check", "cap_apply"]
         else:
-            per = 320 + (d - 27) * 30  # 320…410
             band = "mature"
             tasks = ["bulk_send", "metrics_review", "reply_monitor", "cap_apply", "spam_check"]
-        per = min(per, 450)
         titles = {
-            "seed": "Yeni domain — tohum (çok düşük hacim)",
-            "early": "Yeni domain — erken ısıtma",
-            "ramp": "Yeni domain — yavaş rampa",
-            "scale": "Yeni domain — kontrollü ölçek",
-            "mature": "Yeni domain — olgunlaşma (hâlâ legacy’den düşük)",
+            "seed": "Yeni domain — ilk günler",
+            "early": "Yeni domain — hızlı ısıtma",
+            "ramp": "Yeni domain — rampa",
+            "scale": "Yeni domain — ölçek",
+            "mature": "Yeni domain — hesap tavanına yakın",
         }
         rules = [
             "Yeni domainleri ESKİ domainlerle aynı kampanyada / aynı hacimde kullanma.",
@@ -130,27 +136,22 @@ def day_plan(day: int, *, cohort: str = COHORT_LEGACY) -> dict:
         # Domain başına günlük hedef (legacy / ısınmış).
         # Eski ramp gün 22+ 1800…3400 yazıyordu; ısınan domaine 3240 cap
         # + 10k gece kampanyası Gmail 4.7.28 fail patlatıyordu (26.08).
-        if d <= 3:
-            per = 20 + (d - 1) * 10  # 20, 30, 40
+        per = ramp_daily_cap(d)
+        if d <= 2:
             band = "seed"
             tasks = ["list_scrub", "list_dedupe", "test_send", "spam_check", "bulk_send", "cap_apply"]
-        elif d <= 7:
-            per = 50 + (d - 4) * 20  # 50…110
+        elif d <= 5:
             band = "early"
             tasks = ["list_dedupe", "test_send", "bulk_send", "spam_check", "metrics_review", "cap_apply"]
-        elif d <= 14:
-            per = 130 + (d - 8) * 25  # 130…280
+        elif d <= 8:
             band = "ramp"
             tasks = ["list_scrub", "bulk_send", "spam_check", "metrics_review", "reply_monitor", "cap_apply"]
-        elif d <= 21:
-            per = 300 + (d - 15) * 35  # 300…510
+        elif d <= 11:
             band = "scale"
             tasks = ["list_dedupe", "bulk_send", "metrics_review", "spam_check", "cap_apply"]
         else:
-            per = 550 + (d - 22) * 30  # 550…790
             band = "mature"
             tasks = ["bulk_send", "metrics_review", "reply_monitor", "cap_apply", "spam_check"]
-        per = min(per, 800)
         titles = {
             "seed": "Eski domain — tohum / düşük hacim",
             "early": "Eski domain — erken ısıtma",
@@ -173,7 +174,7 @@ def day_plan(day: int, *, cohort: str = COHORT_LEGACY) -> dict:
         "title": titles.get(band, "Isıtma"),
         "per_domain_target": per,
         "total_target_5": per * n_dom,
-        "daily_cap_suggest": max(40, int(per)),
+        "daily_cap_suggest": int(per),
         "tasks": [
             {
                 "key": k,

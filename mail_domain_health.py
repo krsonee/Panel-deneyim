@@ -22,8 +22,8 @@ FAIL_RATE_MAX = 22.0
 FAIL_PAUSE_FULL_N = 80
 FAIL_RATE_MAX_SMALL_N = 45.0
 COMPLAINT_RATE_MAX = 0.3
-# Kısıtlı hesap: yeni cohort ısınırken günlük tavan; legacy ısınırken WARMING_HARD_MAX.
-NEW_COHORT_DAILY_CAP = 40
+# Eski sabit 40 kalktı. Günlük tavan domain yaşına göre RAMP_DAILY_CAPS.
+ACCOUNT_DAILY_CAP = 20000
 
 try:
     from zoneinfo import ZoneInfo
@@ -234,17 +234,40 @@ def evaluate_and_maybe_pause(conn, domain_id: int, *, hours: int = WINDOW_HOURS)
     return {**rates, "should_pause": pause, "paused": paused, "reason": reason}
 
 
+def _domain_age_day(created_at) -> int:
+    """1 = domainin eklendiği TR günü."""
+    today = datetime.now(OP_TZ).date()
+    raw = str(created_at or "").strip()
+    if not raw:
+        return 1
+    try:
+        text = raw.replace("Z", "+00:00")
+        created = datetime.fromisoformat(text)
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        created_day = created.astimezone(OP_TZ).date()
+    except Exception:
+        try:
+            created_day = datetime.strptime(raw[:10], "%Y-%m-%d").date()
+        except Exception:
+            return 1
+    return max(1, (today - created_day).days + 1)
+
+
 def enforce_constrained_caps(conn) -> int:
-    """Yeni cohort ısınma tavanı 40; ısınan her domain ≤ 600. paused cap'e dokunma."""
+    """Günlük tavanı domain yaşına göre yazar. Pause/burned dokunulmaz.
+
+    warm domainin kapağı indirilmez. Diğerleri bugünün rampa sayısına çekilir,
+    böylece panel her gün artan rakamı gösterir.
+    """
     n = 0
     try:
-        from mail_warmup_program import WARMING_HARD_MAX
+        from mail_warmup_program import ramp_daily_cap
         rows = fetchall(
             conn,
             """
-            SELECT id, daily_cap, hourly_cap,
-                   LOWER(COALESCE(warm_status, 'cold')) AS st,
-                   COALESCE(NULLIF(warmup_cohort, ''), 'new') AS cohort
+            SELECT id, daily_cap, hourly_cap, created_at,
+                   LOWER(COALESCE(warm_status, 'cold')) AS st
             FROM mail_domains
             """,
         ) or []
@@ -254,21 +277,22 @@ def enforce_constrained_caps(conn) -> int:
                 continue
             cap = int(row_get(r, "daily_cap") or 0)
             hourly = int(row_get(r, "hourly_cap") or 0)
-            cohort = (row_get(r, "cohort") or "new").strip().lower()
-            new_cap = cap
-            new_hour = hourly
-            if cohort == "new" and st != "warm":
-                if cap <= 0 or cap > NEW_COHORT_DAILY_CAP:
-                    new_cap = NEW_COHORT_DAILY_CAP
-                new_hour = max(4, min(12, new_hour if new_hour > 0 else 8))
-            elif st == "warming" and cap > WARMING_HARD_MAX:
-                new_cap = WARMING_HARD_MAX
-                new_hour = min(hourly if hourly > 0 else 40, 40)
+            target = ramp_daily_cap(_domain_age_day(row_get(r, "created_at")))
+            if st == "warm":
+                new_cap = min(ACCOUNT_DAILY_CAP, max(cap, target))
+            else:
+                new_cap = target
+            new_hour = max(60, (new_cap + 3) // 4)
+            age_day = _domain_age_day(row_get(r, "created_at"))
             if new_cap != cap or new_hour != hourly:
                 execute(
                     conn,
-                    "UPDATE mail_domains SET daily_cap = ?, hourly_cap = ? WHERE id = ?",
-                    (int(new_cap), int(new_hour), int(r["id"])),
+                    """
+                    UPDATE mail_domains
+                    SET daily_cap = ?, hourly_cap = ?, warm_day = ?
+                    WHERE id = ?
+                    """,
+                    (int(new_cap), int(new_hour), int(age_day), int(r["id"])),
                 )
                 n += 1
     except Exception as exc:
