@@ -22,6 +22,10 @@ FAIL_RATE_MAX = 22.0
 FAIL_PAUSE_FULL_N = 80
 FAIL_RATE_MAX_SMALL_N = 45.0
 COMPLAINT_RATE_MAX = 0.3
+# Elle açılan domain bu süre boyunca sağlık taramasıyla yeniden kilitlenmez.
+# Aynı gün fail tavanı (domain_is_send_blocked) durmaya devam eder.
+MANUAL_UNPAUSE_HOURS = 18
+_MANUAL_UNPAUSE_PREFIX = "manual-unpause-until:"
 # Eski sabit 40 kalktı. Günlük tavan domain yaşına göre RAMP_DAILY_CAPS.
 ACCOUNT_DAILY_CAP = 20000
 
@@ -204,7 +208,7 @@ def unpause_domain(conn, domain_id: int) -> bool:
     bir domain gerçek sorunu çözüldükten sonra bile sürekli 'paused' + health=20
     kalıyordu ve panelde geri alacak bir buton yoktu. Bu, warm_day'i (kaldığı
     yerden devam) ve daily_cap/hourly_cap'i KORUR — sadece durumu ve sağlığı
-    sıfırlar; gerçek sorun düzelmediyse health tekrar düşüp yeniden pause olur.
+    sıfırlar. Elle açılıştan sonra 18 saat sağlık taraması kilidi geri koymaz.
     """
     row = fetchone(conn, "SELECT id, warm_status FROM mail_domains WHERE id = ?", (int(domain_id),))
     if not row:
@@ -212,19 +216,52 @@ def unpause_domain(conn, domain_id: int) -> bool:
     st = (row_get(row, "warm_status") or "").strip().lower()
     if st not in ("paused", "burned"):
         return False
+    until = utcnow() + timedelta(hours=MANUAL_UNPAUSE_HOURS)
+    until_local = until.astimezone(OP_TZ).strftime("%d.%m.%Y %H:%M")
+    note = (
+        f"{_MANUAL_UNPAUSE_PREFIX}{iso(until)}"
+        f"|Elle açıldı. {until_local} TR saatine kadar sağlık kilidi geri gelmez."
+    )[:500]
     execute(
         conn,
         """
         UPDATE mail_domains
-        SET warm_status = 'warming', health_score = 100, health_note = ''
+        SET warm_status = 'warming', health_score = 100, health_note = ?
         WHERE id = ?
         """,
-        (int(domain_id),),
+        (note, int(domain_id)),
     )
     return True
 
 
+def _manual_unpause_open(note: str) -> bool:
+    raw = (note or "").strip()
+    if not raw.startswith(_MANUAL_UNPAUSE_PREFIX):
+        return False
+    stamp = raw[len(_MANUAL_UNPAUSE_PREFIX):].split("|", 1)[0].strip()
+    try:
+        text = stamp.replace("Z", "+00:00")
+        until = datetime.fromisoformat(text)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return utcnow() < until.astimezone(timezone.utc)
+    except Exception:
+        return False
+
+
 def evaluate_and_maybe_pause(conn, domain_id: int, *, hours: int = WINDOW_HOURS) -> dict:
+    note_row = fetchone(
+        conn,
+        "SELECT health_note FROM mail_domains WHERE id = ?",
+        (int(domain_id),),
+    )
+    if note_row and _manual_unpause_open(row_get(note_row, "health_note") or ""):
+        return {
+            "should_pause": False,
+            "paused": False,
+            "reason": "elle açıldı, süre dolmadan kilit yok",
+            "total": 0,
+        }
     stats = _domain_send_stats(conn, domain_id, hours=hours)
     rates = compute_rates(stats)
     pause, reason = should_pause(rates)
