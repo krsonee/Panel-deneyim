@@ -360,6 +360,7 @@
                 <span>Domain havuzu</span>
                 <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
                   <button type="button" class="btn btn-sm btn-secondary" id="mm-domains-bulk-toggle">Toplu ekle</button>
+                  <button type="button" class="btn btn-sm btn-danger" id="mm-domains-bulk-delete" disabled>Seçilenleri sil (<span id="mm-domains-sel-count">0</span>)</button>
                   <button type="button" class="btn btn-sm btn-secondary" id="mm-domains-refresh">Yenile</button>
                 </div>
               </div>
@@ -441,8 +442,8 @@
               </div>
               <div class="table-wrap"><div class="mm-domains-scroll">
                 <table>
-                  <thead><tr><th>Domain</th><th>From</th><th>Warm</th><th>Cap</th><th>Health</th><th>Tahsis</th><th></th></tr></thead>
-                  <tbody id="mm-domains-table"><tr><td colspan="7" class="empty">—</td></tr></tbody>
+                  <thead><tr><th style="width:28px;"><input type="checkbox" id="mm-domains-sel-all" title="Bu sayfadakileri seç" aria-label="Bu sayfadakileri seç"></th><th>Domain</th><th>From</th><th>Warm</th><th>Cap</th><th>Health</th><th>Tahsis</th><th></th></tr></thead>
+                  <tbody id="mm-domains-table"><tr><td colspan="8" class="empty">—</td></tr></tbody>
                 </table>
               </div></div>
               <div class="mm-pager" id="mm-domains-pager"></div>
@@ -564,6 +565,39 @@
               <button type="button" class="btn btn-secondary" id="mm-alloc-cancel">İptal</button>
               <button type="button" class="btn btn-danger" id="mm-alloc-clear" title="Tüm tahsisleri kaldır">Tahsisi kaldır</button>
               <button type="button" class="btn btn-primary" id="mm-alloc-confirm">Firmaya ver / aktar</button>
+            </div>
+          </div>
+        </div>
+        <div class="mm-modal-overlay" id="mm-domain-del-modal" aria-hidden="true">
+          <div class="mm-modal" role="dialog" aria-labelledby="mm-domain-del-title" style="width:min(720px,100%);max-height:88vh;overflow-y:auto;">
+            <h3 id="mm-domain-del-title">Domaini sil</h3>
+            <p>Kalıcı silme. Gönderim geçmişi (mail_sends / kampanyalar) silinmez; domain adı geçmiş kayıtlarda saklanır.</p>
+            <div id="mm-domain-del-body" class="hint">Yükleniyor…</div>
+            <label class="mm-switch" style="margin-top:0.75rem;">
+              <input type="checkbox" id="mm-domain-del-alibaba">
+              <span class="mm-switch-track"></span>
+              <span id="mm-domain-del-alibaba-label">Alibaba DirectMail'den de sil (gönderen adres + domain)</span>
+            </label>
+            <div style="margin-top:0.35rem;">
+              <button type="button" class="btn btn-sm btn-secondary" id="mm-domain-del-lookup">Alibaba'dan oku (salt-okunur)</button>
+            </div>
+            <label class="mm-switch" style="margin-top:0.6rem;opacity:0.6;" title="Panelde DNS sağlayıcı entegrasyonu yok">
+              <input type="checkbox" id="mm-domain-del-dns" disabled>
+              <span class="mm-switch-track"></span>
+              <span>Mail DNS kayıtlarını sil — otomasyon yok, aşağıdaki kayıtları DNS panelinden elle sil</span>
+            </label>
+            <details id="mm-domain-del-dns-wrap" style="margin-top:0.6rem;">
+              <summary style="cursor:pointer;font-size:0.8rem;">Elle silinecek DNS kayıtları</summary>
+              <div id="mm-domain-del-dns-list" class="hint" style="margin-top:0.4rem;"></div>
+            </details>
+            <div style="margin-top:0.85rem;">
+              <label for="mm-domain-del-confirm" id="mm-domain-del-confirm-label" style="font-size:0.78rem;">Onay için domain adını yaz</label>
+              <textarea id="mm-domain-del-confirm" rows="1" autocomplete="off" spellcheck="false" style="width:100%;font-family:monospace;font-size:0.8rem;"></textarea>
+            </div>
+            <div id="mm-domain-del-result" class="hint" style="margin-top:0.6rem;"></div>
+            <div class="mm-modal-actions">
+              <button type="button" class="btn btn-secondary" id="mm-domain-del-cancel">Kapat</button>
+              <button type="button" class="btn btn-danger" id="mm-domain-del-confirm-btn" disabled>Kalıcı sil</button>
             </div>
           </div>
         </div>
