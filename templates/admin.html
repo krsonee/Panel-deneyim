@@ -2428,7 +2428,7 @@
             <form id="makrolink-create-form">
               <div class="form-row-4">
                 <div class="form-span-2"><label for="makrolink-dest">Hedef link <span class="muted">(site URL — eklediğiniz domain)</span></label>
-                  <input id="makrolink-dest" placeholder="{% if panel.brand == 'bizzo' %}https://bizzocasino168.com/?register=affadi{% else %}https://ornek-domain.com/promotions{% endif %}" required autocomplete="off">
+                  <input id="makrolink-dest" placeholder="{% if panel.brand == 'bizzo' %}https://bizzocasino168.com/?register=affadi{% else %}https://makroaff.com/JPEDPTFMAD{% endif %}" required autocomplete="off">
                 </div>
                 <div><label for="makrolink-label">Etiket</label><input id="makrolink-label" placeholder="örn. slot kampanya" required autocomplete="off"></div>
                 <div><label for="makrolink-code">Özel kod</label><input id="makrolink-code" placeholder="{% if panel.brand == 'bizzo' %}örn. maumut{% else %}örn. slot-kampanya{% endif %}" required autocomplete="off"></div>
@@ -2454,11 +2454,7 @@
               </div>
               {% endif %}
               <div class="form-row-4" style="margin-top:0.5rem;">
-                {% if panel.features.smartico %}
-                <div><label for="makrolink-affid">Smartico Affiliate ID</label><input id="makrolink-affid" placeholder="örn. 12345 (online eşleme için)" autocomplete="off"></div>
-                {% else %}
                 <input type="hidden" id="makrolink-affid" value="">
-                {% endif %}
                 <div><label for="makrolink-ref">Ref notu</label><input id="makrolink-ref" placeholder="opsiyonel" autocomplete="off"></div>
                 <div><label for="makrolink-category">Kategori</label>
                   <select id="makrolink-category" required>
@@ -2478,7 +2474,7 @@
               <div style="margin-top:0.55rem;display:flex;justify-content:flex-end;">
                 <button type="submit" class="btn btn-primary" id="btn-makrolink-create">Kısalt &amp; kopyala</button>
               </div>
-              <p class="muted-sm" style="margin-top:0.4rem;">Hedef olarak takip ettiğiniz domain URL’sini girin. Online takip: Ayarlar’daki <strong>canlı domain grubu</strong>.</p>
+              <p class="muted-sm" style="margin-top:0.4rem;">Hedefe <code>https://makroaff.com/KOD</code> yaz veya sadece affiliate kodunu yaz. Kısa link <code>makrovip.com/kod</code> o adrese gider. Smartico kullanılmaz.</p>
             </form>
             <div id="makrolink-created-box" style="display:none;margin-top:0.75rem;padding:0.65rem 0.75rem;border:1px solid var(--border, #333);border-radius:8px;">
               <div class="muted" style="font-size:0.72rem;margin-bottom:0.25rem;">Son oluşturulan kısa link</div>
@@ -2489,7 +2485,7 @@
               </div>
               <div id="makrolink-created-urls" style="display:none;margin-top:0.5rem;flex-direction:column;gap:0.3rem;"></div>
             </div>
-            <p class="hint" style="margin-top:0.5rem;">{% if panel.brand == "bizzo" %}Akış: <code>domain1.com/xxx</code> · <code>domain2.com/xxx</code> → hedef site URL’si. Hepsi aynı koda gider.{% else %}Akış: <code>makrovip.com/kod</code> veya <code>makrosms.com/kod</code> → hedef site. <code>makroz.ink</code> yalnızca paneldir.{% endif %}</p>
+            <p class="hint" style="margin-top:0.5rem;">{% if panel.brand == "bizzo" %}Akış: <code>domain1.com/xxx</code> · <code>domain2.com/xxx</code> → hedef site URL’si. Hepsi aynı koda gider.{% else %}Akış: <code>makrovip.com/kod</code> veya <code>makrosms.com/kod</code> → <code>makroaff.com/AFFKOD</code>. <code>makroz.ink</code> yalnızca paneldir.{% endif %}</p>
           </div>
           <div class="table-wrap">
             <div class="makrolink-table-toolbar" style="flex-wrap:wrap;gap:0.45rem;align-items:end;">
@@ -3264,14 +3260,10 @@
         </div>
         <div style="margin-top:0.65rem;">
           <label for="makrolink-edit-dest">Hedef site URL</label>
-          <input id="makrolink-edit-dest" autocomplete="off" placeholder="https://ornek-domain.com/…">
+          <input id="makrolink-edit-dest" autocomplete="off" placeholder="https://makroaff.com/JPEDPTFMAD">
         </div>
         <div class="form-row-4" style="margin-top:0.65rem;">
-          {% if panel.features.smartico %}
-          <div><label for="makrolink-edit-affid">Smartico Affiliate ID</label><input id="makrolink-edit-affid" autocomplete="off"></div>
-          {% else %}
           <input type="hidden" id="makrolink-edit-affid" value="">
-          {% endif %}
           <div><label for="makrolink-edit-ref">Ref notu</label><input id="makrolink-edit-ref" autocomplete="off"></div>
           {% if panel.brand != "bizzo" %}
           <div>

@@ -1,6 +1,6 @@
-"""MakroLink — kısa link (çoklu domain) → Smartico go.aff.
+"""MakroLink — kısa link (makrovip.com / makrosms.com) → makroaff.com/KOD.
 
-Akış: sada.com/xxx | makrovip.com/xxx → go.aff.affilatemakrobet.com/slug
+Akış: makrovip.com/xxx → https://makroaff.com/AFFKOD
 GA4: tek property, Measurement Protocol (tüm short host'lar).
 """
 
@@ -46,6 +46,8 @@ DEFAULT_AFF_BASE = BRAND.get("default_aff_base") or ""
 LEGACY_SMARTICO_AFF_HOST = "go.aff.makroaffi.com"
 CURRENT_SMARTICO_AFF_HOST = "go.aff.affilatemakrobet.com"
 CURRENT_SMARTICO_AFF_BASE = "https://go.aff.affilatemakrobet.com"
+MAKRO_AFF_HOST = "makroaff.com"
+MAKRO_AFF_BASE = "https://makroaff.com"
 SMARTICO_ENABLED = _panel_feature("smartico")
 # Bizzo: en fazla N short host; Makro: 0 = sınırsız
 MAX_SHORT_HOSTS = int(BRAND.get("shortlink_max_hosts") or 0)
@@ -741,14 +743,19 @@ def normalize_smartico_aff_url(conn, raw):
     return out
 
 
+def _is_bare_aff_code(raw):
+    raw = (raw or "").strip()
+    return bool(re.fullmatch(r"[A-Za-z0-9_-]{4,64}", raw) and "://" not in raw and "/" not in raw)
+
+
 def normalize_destination_url(conn, raw):
-    """Hedef: eklenen casino/site URL'si (https://domain/…). Smartico kapalı."""
+    """Hedef: https://makroaff.com/KOD veya tam site URL'si. Smartico go.aff'e çevrilmez."""
     raw = (raw or "").strip()
     if not raw:
         raise ValueError("Hedef link gerekli.")
 
-    if SMARTICO_ENABLED and re.fullmatch(r"[A-Za-z0-9_-]{4,64}", raw) and "://" not in raw and "/" not in raw:
-        return normalize_smartico_aff_url(conn, raw)
+    if _is_bare_aff_code(raw):
+        return f"{MAKRO_AFF_BASE}/{raw}"
 
     if not raw.startswith("http"):
         raw = "https://" + raw.lstrip("/")
@@ -756,8 +763,17 @@ def normalize_destination_url(conn, raw):
     if not _valid_url(raw):
         raise ValueError("Geçerli hedef URL gerekli (https://…).")
 
-    if SMARTICO_ENABLED and is_smartico_destination(conn, raw):
-        return normalize_smartico_aff_url(conn, raw)
+    p = urlparse(raw)
+    host = (p.netloc or "").lower().removeprefix("www.")
+    # makroaff.com/KOD — path'teki affiliate kodu aynen kalır
+    if host == MAKRO_AFF_HOST or host.endswith("." + MAKRO_AFF_HOST):
+        path = p.path or "/"
+        out = f"{p.scheme}://{host}{path}"
+        if p.query:
+            out += "?" + p.query
+        if p.fragment:
+            out += "#" + p.fragment
+        return out
 
     p = urlparse(raw)
     host = (p.netloc or "").lower()
