@@ -159,6 +159,13 @@ def main():
                     print(f"✉️  domain auto-pause count={n_pause}")
             except Exception as hexc:
                 print(f"⚠️  domain health tick: {hexc}")
+            try:
+                from mail_ops import maybe_heal_engagement_tags
+                n_heal = maybe_heal_engagement_tags()
+                if n_heal:
+                    print(f"✉️  engagement tag heal={n_heal}")
+            except Exception as eexc:
+                print(f"⚠️  engagement tag heal: {eexc}")
         except Exception as exc:
             print(f"⚠️  worker loop: {exc}")
         time.sleep(12)

@@ -868,6 +868,34 @@ def _inject_tracking(conn, body, *, send_id, contact_id=None, campaign_id=None, 
     return body
 
 
+_TAG_COUNT_RECOUNTED = set()
+
+
+def _bump_registry_tag_count(conn, tag):
+    """Etiket sayacı. 0 ise bir kez canlı say (eski gönderimler ekranda 0 kalmasın)."""
+    tag = (tag or "").strip()
+    if not tag:
+        return
+    try:
+        from database import _table_columns
+        cols = _table_columns(conn, "mail_contact_tags") or set()
+    except Exception:
+        cols = set()
+    if not cols or "contact_count" not in cols:
+        return
+    row = fetchone(conn, "SELECT contact_count FROM mail_contact_tags WHERE name = ?", (tag,))
+    current = int((row["contact_count"] if row else 0) or 0)
+    if current <= 0 and tag not in _TAG_COUNT_RECOUNTED:
+        _TAG_COUNT_RECOUNTED.add(tag)
+        _recount_tag(conn, tag)
+        return
+    execute(
+        conn,
+        "UPDATE mail_contact_tags SET contact_count = COALESCE(contact_count, 0) + 1 WHERE name = ?",
+        (tag,),
+    )
+
+
 def _tag_contact(conn, contact_id, tag, now=None):
     if not contact_id or not tag:
         return
@@ -876,20 +904,46 @@ def _tag_contact(conn, contact_id, tag, now=None):
     if not row:
         return
     tags = _parse_tags(row["tags"])
-    if tag not in tags:
+    added = tag not in tags
+    if added:
         tags.append(tag)
         execute(
             conn,
             "UPDATE mail_contacts SET tags = ?, updated_at = ? WHERE id = ?",
             (_tags_json(tags), now, contact_id),
         )
-    exists = scalar(conn, "SELECT COUNT(*) FROM mail_contact_tags WHERE name = ?", (tag,))
-    if not exists:
-        insert_returning_id(
-            conn,
-            "INSERT INTO mail_contact_tags (name, created_at) VALUES (?, ?)",
-            (tag, now),
-        )
+    # Registry insert ayrı savepoint: çakışma tüm gönderim transaction'ını öldürmesin.
+    sp = "sp_mail_tag_reg"
+    try:
+        execute(conn, f"SAVEPOINT {sp}")
+        exists = scalar(conn, "SELECT COUNT(*) FROM mail_contact_tags WHERE name = ?", (tag,))
+        if not exists:
+            insert_returning_id(
+                conn,
+                "INSERT INTO mail_contact_tags (name, created_at) VALUES (?, ?)",
+                (tag, now),
+            )
+        execute(conn, f"RELEASE SAVEPOINT {sp}")
+    except Exception as exc:
+        print(f"⚠️  mail_contact_tags insert {tag}: {exc}")
+        try:
+            execute(conn, f"ROLLBACK TO SAVEPOINT {sp}")
+        except Exception:
+            safe_rollback(conn)
+        return
+    if not added:
+        return
+    sp2 = "sp_mail_tag_count"
+    try:
+        execute(conn, f"SAVEPOINT {sp2}")
+        _bump_registry_tag_count(conn, tag)
+        execute(conn, f"RELEASE SAVEPOINT {sp2}")
+    except Exception as exc:
+        print(f"⚠️  mail tag count {tag}: {exc}")
+        try:
+            execute(conn, f"ROLLBACK TO SAVEPOINT {sp2}")
+        except Exception:
+            safe_rollback(conn)
 
 
 def _untag_contact(conn, contact_id, tag, now=None):
@@ -1084,6 +1138,11 @@ _EXCLUDE_SENT_EXEMPT_EXACT = frozenset({
     "tolgatest", "tolga test", "tolga-test", "tolga_test",
     "makrotest", "makro test", "makro-test", "makro_test",
 })
+# Açan / tıklayan havuzu zaten mail almış kişilerdir. «Önceden gönderilenleri
+# hariç tut» açıkken bu etiketler 0 kişi dönerdi — açanlara tekrar yazılamıyordu.
+_EXCLUDE_SENT_ENGAGEMENT = frozenset({
+    "mail_acan", "mail_tiklayan", "mail_acan_tiklayan",
+})
 _EXCLUDE_SENT_EXEMPT_PREFIXES = (
     "test-", "test_", "test:", "test/", "test ",
     "qa-", "qa_", "qa:", "qa/", "qa ",
@@ -1114,6 +1173,8 @@ def _tag_is_exclude_sent_exempt(tag, custom_exempt=None):
         return False
     tl = t.lower().replace(" ", "")  # «tolga test» / «TolgaTest»
     tl_raw = t.lower()
+    if tl_raw in _EXCLUDE_SENT_ENGAGEMENT:
+        return True
     if tl_raw in _EXCLUDE_SENT_EXEMPT_EXACT or tl in {x.replace(" ", "") for x in _EXCLUDE_SENT_EXEMPT_EXACT}:
         return True
     for c in (custom_exempt or []):
@@ -2789,9 +2850,16 @@ def _cleanup_empty_tags(conn, names=None):
             cached = None
         usage = cached if cached is not None else _tag_usage_count(conn, name)
         if usage == 0:
-            # Güvenlik: registry 0 diyorsa bir kez canlı doğrula
+            # Güvenlik: registry 0 diyorsa bir kez canlı doğrula.
+            # Sayım patlarsa (timeout) 0 sanıp etiketi silme — açan/gönderilen kaydı kayboluyordu.
             if cached == 0:
-                usage = _tag_usage_count(conn, name)
+                try:
+                    clause, params = _tag_match_clause(name)
+                    usage = int(scalar(
+                        conn, f"SELECT COUNT(*) FROM mail_contacts WHERE {clause}", params
+                    ) or 0)
+                except Exception:
+                    continue
             if usage == 0:
                 execute(conn, "DELETE FROM mail_contact_tags WHERE name = ?", (name,))
                 deleted.append(name)

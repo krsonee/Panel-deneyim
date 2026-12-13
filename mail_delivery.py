@@ -766,6 +766,11 @@ def deliver_mail(
                             (msg_id or "", now, send_id),
                         )
                         try:
+                            from mail_ops import tag_send_outcome
+                            tag_send_outcome(conn, contact_id, "sent", now)
+                        except Exception:
+                            pass
+                        try:
                             from mail_credit import consume_credit
                             consume_credit(conn, tenant_id=credit_tenant_id, n=1)
                         except Exception:

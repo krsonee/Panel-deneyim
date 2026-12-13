@@ -336,28 +336,51 @@ def apply_unsubscribe(conn, token):
     return True, email
 
 
+def _contact_id_for_send(conn, row):
+    """Gönderim satırındaki kontak. Yoksa adresten bul ve send'e yaz."""
+    cid = row.get("contact_id")
+    if cid:
+        return cid
+    email = (row.get("to_email") or "").strip().lower()
+    if not email or "@" not in email:
+        return None
+    hit = fetchone(
+        conn,
+        "SELECT id FROM mail_contacts WHERE LOWER(email) = ? LIMIT 1",
+        (email,),
+    )
+    if not hit:
+        return None
+    cid = hit["id"]
+    execute(
+        conn,
+        "UPDATE mail_sends SET contact_id = ? WHERE id = ? AND contact_id IS NULL",
+        (cid, row["id"]),
+    )
+    return cid
+
+
 def record_open(conn, send_id):
     now = iso(utcnow())
     row = fetchone(
         conn,
-        "SELECT id, opened_at, clicked_at, contact_id FROM mail_sends WHERE id = ?",
+        "SELECT id, opened_at, clicked_at, contact_id, to_email FROM mail_sends WHERE id = ?",
         (int(send_id),),
     )
     if not row:
         return False
+    cid = _contact_id_for_send(conn, row)
     if not row.get("opened_at"):
         execute(conn, "UPDATE mail_sends SET opened_at = ? WHERE id = ?", (now, send_id))
-        if row.get("contact_id"):
-            try:
-                from mailing_routes import _tag_contact
-                cid = row["contact_id"]
-                _tag_contact(conn, cid, "mail_acan", now)
-                # Açıp tıklayan havuzu — daha önce tıklamışsa
-                if row.get("clicked_at"):
-                    _tag_contact(conn, cid, "mail_tiklayan", now)
-                    _tag_contact(conn, cid, "mail_acan_tiklayan", now)
-            except Exception:
-                pass
+    if cid:
+        try:
+            from mailing_routes import _tag_contact
+            _tag_contact(conn, cid, "mail_acan", now)
+            if row.get("clicked_at"):
+                _tag_contact(conn, cid, "mail_tiklayan", now)
+                _tag_contact(conn, cid, "mail_acan_tiklayan", now)
+        except Exception:
+            pass
     return True
 
 
@@ -375,6 +398,81 @@ def tag_send_outcome(conn, contact_id, status, now=None):
             _tag_contact(conn, contact_id, "mail_hata", now)
     except Exception:
         pass
+
+
+_HEAL_NEXT = {"open": 0.0, "sent": 0.0}
+
+
+def maybe_heal_engagement_tags():
+    """Eski gönderim / açılma satırlarına mail_gonderilen ve mail_acan etiketini yazar.
+
+    Etiket yalnız contact_id varken konuyordu. contact_id boş kalan ya da etiket
+    yazılamadan kapanan gönderimler açan listesinde görünmüyordu.
+    """
+    import time
+
+    now_ts = time.time()
+    if now_ts < _HEAL_NEXT["open"] and now_ts < _HEAL_NEXT["sent"]:
+        return 0
+    n = 0
+    with closing(get_db()) as conn:
+        if now_ts >= _HEAL_NEXT["open"]:
+            n += _heal_engagement_cursor(conn, kind="open")
+        if now_ts >= _HEAL_NEXT["sent"]:
+            n += _heal_engagement_cursor(conn, kind="sent")
+        try:
+            conn.commit()
+        except Exception:
+            safe_rollback(conn)
+    return n
+
+
+def _heal_engagement_cursor(conn, *, kind):
+    import time
+
+    key = "engagement_heal_open_id" if kind == "open" else "engagement_heal_sent_id"
+    try:
+        cursor = int(get_mail_setting(conn, key, "0") or 0)
+    except Exception:
+        cursor = 0
+    if kind == "open":
+        where = (
+            "id > ? AND opened_at IS NOT NULL AND TRIM(COALESCE(opened_at, '')) <> ''"
+        )
+        tag = "mail_acan"
+    else:
+        where = "id > ? AND status IN ('sent', 'simulated')"
+        tag = "mail_gonderilen"
+    rows = fetchall(
+        conn,
+        f"""
+        SELECT id, contact_id, to_email
+        FROM mail_sends
+        WHERE {where}
+        ORDER BY id ASC
+        LIMIT 300
+        """,
+        (cursor,),
+    ) or []
+    if not rows:
+        _HEAL_NEXT[kind] = time.time() + 6 * 3600
+        return 0
+    from mailing_routes import _tag_contact
+
+    last = cursor
+    n = 0
+    now = iso(utcnow())
+    for raw in rows:
+        row = dict(raw)
+        last = int(row["id"])
+        cid = _contact_id_for_send(conn, row)
+        if not cid:
+            continue
+        _tag_contact(conn, cid, tag, now)
+        n += 1
+    upsert_mail_setting(conn, key, str(last))
+    _HEAL_NEXT[kind] = time.time() + (15 if len(rows) >= 300 else 6 * 3600)
+    return n
 
 
 def tag_click_outcome(conn, contact_id, *, opened=False, now=None):
