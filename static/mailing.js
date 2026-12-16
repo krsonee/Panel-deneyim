@@ -3715,8 +3715,66 @@
     }
   }
 
+  function mailRenderTeamUsage(res) {
+    var card = document.getElementById("mail-team-usage-card");
+    var body = document.getElementById("mail-team-usage-body");
+    var head = document.getElementById("mail-team-usage-head");
+    var note = document.getElementById("mail-team-usage-note");
+    if (!card || !body) return;
+    if (!mailCanManageMembers()) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+    if (!res || !res.ok) {
+      if (note) note.textContent = "";
+      body.innerHTML = '<tr><td colspan="6" class="empty">' +
+        esc((res && res.data && res.data.error) || "Ekip raporu alınamadı") + "</td></tr>";
+      return;
+    }
+    var data = res.data || {};
+    if (note) note.textContent = data.note || "";
+    var showFirm = !!data.show_firm;
+    if (head) {
+      head.innerHTML = (showFirm ? "<th>Firma</th>" : "") +
+        "<th>Kişi</th><th>Rol</th><th>Gönderilen mail</th><th>Giriş</th><th>Panel işlemi</th>";
+    }
+    var rows = data.rows || [];
+    var cols = showFirm ? 6 : 5;
+    if (!rows.length) {
+      body.innerHTML = '<tr><td colspan="' + cols + '" class="empty">Bu ekipte listelenecek üye yok</td></tr>';
+      return;
+    }
+    body.innerHTML = rows.map(function (r) {
+      var name = r.display_name || r.username || "—";
+      if (r.username && r.display_name && r.display_name !== r.username) {
+        name += " (" + r.username + ")";
+      }
+      if (!r.active) name += " · pasif";
+      return "<tr>" +
+        (showFirm ? ("<td>" + esc(r.tenant_name || "—") + "</td>") : "") +
+        "<td>" + esc(name) + "</td>" +
+        "<td>" + esc(r.role_label || r.role || "—") + "</td>" +
+        "<td>" + fmtNum(r.sent) + "</td>" +
+        "<td>" + fmtNum(r.logins) + "</td>" +
+        "<td>" + fmtNum(r.actions) + "</td></tr>";
+    }).join("");
+  }
+
+  function mailLoadTeamUsage() {
+    var card = document.getElementById("mail-team-usage-card");
+    if (!card || !mailCanManageMembers()) {
+      if (card) card.hidden = true;
+      return Promise.resolve();
+    }
+    var url = "/api/mailing/reports/team-usage?date_from=" +
+      encodeURIComponent(mailRepRange.from) + "&date_to=" + encodeURIComponent(mailRepRange.to);
+    return mailApi(url).then(mailRenderTeamUsage);
+  }
+
   function mailLoadReports() {
     mailInitRepDateRangeUI();
+    mailLoadTeamUsage();
     var channel = (document.getElementById("mail-rep-channel") || {}).value || "";
     var status = (document.getElementById("mail-rep-status") || {}).value || "";
     var dateParams = mailRepDateParams();

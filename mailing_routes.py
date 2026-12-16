@@ -8294,6 +8294,49 @@ def create_mailing_blueprint(permission_required):
             "recent": recent,
         })
 
+    @bp.route("/reports/team-usage", methods=["GET"])
+    @mail_perm(*MAIL_REP)
+    def reports_team_usage():
+        """Kişi başı gönderim ve panel kullanımı.
+
+        Üye ve operatör 403. Çağrı yetkilisi yalnız kendi çatısının
+        üyelerini görür. Süper admin her firmayı ve ekip yetkilisinin
+        kendi satırını görür; seçili tenant veya X-Tenant-Id daraltmaz.
+        İstemciden gelen user_id / tenant_id yok sayılır.
+        """
+        from flask import session
+
+        from mail_team_report import parse_report_day, team_usage_report
+        from mail_tenant import get_data_visible_from, session_can_manage_members
+
+        if not session_can_manage_members():
+            return jsonify({"error": "Bu rapor yalnız ekip yetkilisine açıktır."}), 403
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        try:
+            date_from = parse_report_day(request.args.get("date_from"))
+            date_to = parse_report_day(request.args.get("date_to"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        if date_from and date_to and date_from > date_to:
+            return jsonify({"error": "Tarih aralığı geçersiz."}), 400
+        is_sa = bool(session.get("mail_is_superadmin"))
+        tenant_id = None if is_sa else scope.tenant_id
+        if not is_sa and not tenant_id:
+            return jsonify({"error": "Firma oturumu gerekli."}), 403
+        with closing(get_db()) as conn:
+            created_since = None if is_sa else get_data_visible_from(conn, int(tenant_id))
+            payload = team_usage_report(
+                conn,
+                tenant_id=int(tenant_id) if tenant_id else None,
+                include_supervisors=is_sa,
+                date_from=date_from,
+                date_to=date_to,
+                created_since=created_since,
+            )
+        return jsonify(payload)
+
     # ── Domains / Settings ─────────────────────────────────────
     def _domain_public(row):
         try:
