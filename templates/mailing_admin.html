@@ -46,7 +46,7 @@
       <div class="sidebar-brand">
         <div>
           <h1>Mikro<span>mail</span></h1>
-          <p>{{ display_name }}{% if is_superadmin %} · süper admin{% endif %}</p>
+          <p>{{ display_name }}{% if is_superadmin %} · süper admin{% elif role_label %} · {{ role_label }}{% endif %}</p>
         </div>
         <button type="button" class="mm-sidebar-toggle" id="mm-sidebar-toggle" title="Menüyü daralt/genişlet" aria-label="Menü">☰</button>
       </div>
@@ -250,11 +250,11 @@
                   <div id="mm-t-login-fields">
                     <div class="form-row-4" style="margin:0;">
                       <div>
-                        <div class="mm-label-row"><label>Owner kullanıcı</label><span class="mm-tip" tabindex="0" data-tip="Firma paneli giriş adı">?</span></div>
+                        <div class="mm-label-row"><label>Ekip yöneticisi</label><span class="mm-tip" tabindex="0" data-tip="Bu hesap çatıdaki her üyenin şablonunu ve gönderim raporunu görür. Üyeler yalnız kendininkini görür. Hepsi aynı tahsisli domainden gönderir.">?</span></div>
                         <input id="mm-t-user" value="admin">
                       </div>
                       <div>
-                        <div class="mm-label-row"><label>Owner şifre</label><span class="mm-tip" tabindex="0" data-tip="Panel açılacaksa en az 8 karakter">?</span></div>
+                        <div class="mm-label-row"><label>Ekip yöneticisi şifre</label><span class="mm-tip" tabindex="0" data-tip="Panel açılacaksa en az 8 karakter. İlk girişte şifre ve 2FA istenir.">?</span></div>
                         <input id="mm-t-pass" type="password" minlength="8">
                       </div>
                     </div>
@@ -330,17 +330,24 @@
                 <div class="mm-label-row" style="margin:0 0 0.5rem;"><label>Firma kullanıcıları</label></div>
                 <div class="table-wrap"><div class="table-scroll">
                   <table>
-                    <thead><tr><th>Kullanıcı</th><th>Görünen ad</th><th>Durum</th><th>Güvenlik</th><th>Yetki</th><th></th></tr></thead>
-                    <tbody id="mm-act-user-rows"><tr><td colspan="6" class="empty">—</td></tr></tbody>
+                    <thead><tr><th>Kullanıcı</th><th>Görünen ad</th><th>Rol</th><th>Durum</th><th>Güvenlik</th><th>Yetki</th><th></th></tr></thead>
+                    <tbody id="mm-act-user-rows"><tr><td colspan="7" class="empty">—</td></tr></tbody>
                   </table>
                 </div></div>
                 <form id="mm-user-add-form" class="form-row-4" style="margin-top:0.75rem;">
-                  <div><label>Kullanıcı adı</label><input id="mm-nu-username" required placeholder="operator1"></div>
+                  <div><label>Kullanıcı adı</label><input id="mm-nu-username" required placeholder="uye1"></div>
                   <div><label>Görünen ad</label><input id="mm-nu-display" placeholder="opsiyonel"></div>
+                  <div><label>Rol</label>
+                    <select id="mm-nu-role">
+                      <option value="member" selected>Üye</option>
+                      <option value="team_admin">Ekip yöneticisi</option>
+                    </select>
+                  </div>
                   <div><label>Şifre</label><input id="mm-nu-password" type="password" minlength="8" required placeholder="en az 8 karakter"></div>
                   <div style="display:flex;align-items:flex-end;"><button type="submit" class="btn btn-primary">Kullanıcı ekle</button></div>
                 </form>
-                <p class="hint" id="mm-user-add-hint" style="margin-top:0.4rem;"></p>
+                <p class="hint" style="margin-top:0.4rem;">Üye yalnız kendi şablonunu, gönderimini ve raporunu görür. Ekip yöneticisi çatıdaki herkesi görür. Domain tahsisi firmaya aittir; ekip aynı domainden gönderir.</p>
+                <p class="hint" id="mm-user-add-hint" style="margin-top:0.2rem;"></p>
               </div>
             </section>
             <section class="card">
@@ -584,6 +591,13 @@
             <div class="form-row-4" style="margin:0;">
               <div><label>Kullanıcı adı</label><input id="mm-ue-username"></div>
               <div><label>Görünen ad</label><input id="mm-ue-display"></div>
+              <div><label>Rol</label>
+                <select id="mm-ue-role">
+                  <option value="member">Üye</option>
+                  <option value="team_admin">Ekip yöneticisi</option>
+                  <option value="operator">Operatör (eski, çatıyı görür)</option>
+                </select>
+              </div>
             </div>
             <label class="mm-switch" style="margin-top:0.75rem;">
               <input type="checkbox" id="mm-ue-active">
@@ -610,9 +624,11 @@
     window.MAIL_STANDALONE = true;
     window.MAIL_IS_SUPERADMIN = {{ "true" if is_superadmin else "false" }};
     window.MAIL_TENANT_ID = {{ tenant_id if tenant_id else "null" }};
+    window.MAIL_ROLE = {{ role|tojson }};
+    window.MAIL_ROLE_LABEL = {{ role_label|tojson }};
   </script>
-  <script src="/static/mailing.js?v=20261204mm54"></script>
-  <script src="/static/mailing_platform.js?v=20260824mm22"></script>
+  <script src="/static/mailing.js?v=20261216team1"></script>
+  <script src="/static/mailing_platform.js?v=20261216team1"></script>
   <script>
     (function () {
       document.getElementById("module-mailing-panel")?.removeAttribute("hidden");

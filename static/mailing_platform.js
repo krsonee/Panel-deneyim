@@ -82,9 +82,21 @@
     return '<svg class="mm-ico" viewBox="0 0 24 24" aria-hidden="true">' + (p[name] || "") + "</svg>";
   }
 
+  function roleLabel(role) {
+    if (role === "member") return "Üye";
+    if (role === "operator") return "Operatör";
+    if (role === "owner" || role === "team_admin" || role === "admin") return "Ekip yöneticisi";
+    return role || "—";
+  }
+
   function syncOperatorBadge(tid) {
     var badge = document.getElementById("mm-operator-badge");
     if (!badge) return;
+    if (!window.MAIL_IS_SUPERADMIN && window.MAIL_ROLE_LABEL) {
+      badge.hidden = false;
+      badge.textContent = window.MAIL_ROLE_LABEL;
+      return;
+    }
     var id = tid != null ? Number(tid) : (window.MAIL_TENANT_ID ? Number(window.MAIL_TENANT_ID) : 0);
     if (id) {
       badge.hidden = false;
@@ -180,7 +192,7 @@
     var tbody = document.getElementById("mm-act-user-rows");
     if (!tbody) return;
     if (!users || !users.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty">Henüz panel kullanıcısı yok</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7" class="empty">Henüz panel kullanıcısı yok</td></tr>';
       return;
     }
     tbody.innerHTML = users.map(function (u) {
@@ -200,6 +212,7 @@
       return "<tr>" +
         "<td>" + esc(u.username) + "</td>" +
         "<td>" + esc(u.display_name || "") + "</td>" +
+        "<td>" + esc(roleLabel(u.role)) + "</td>" +
         "<td>" + activeBadge + "</td>" +
         '<td style="white-space:nowrap;">' + secBadges + "</td>" +
         "<td>" + permCount + " / " + MAILING_PERM_KEYS.length + "</td>" +
@@ -1489,9 +1502,10 @@
         var username = document.getElementById("mm-nu-username").value.trim();
         var password = document.getElementById("mm-nu-password").value;
         var display = document.getElementById("mm-nu-display").value.trim();
+        var role = (document.getElementById("mm-nu-role") || {}).value || "member";
         apiRetry("/api/platform/tenants/" + _activityTenantId + "/users", {
           method: "POST",
-          body: { username: username, password: password, display_name: display }
+          body: { username: username, password: password, display_name: display, role: role }
         }).then(function (res) {
           if (!res.ok) {
             if (hint) hint.textContent = (res.data && res.data.error) || "Oluşturulamadı";
@@ -1525,6 +1539,7 @@
             username: document.getElementById("mm-ue-username").value.trim(),
             display_name: document.getElementById("mm-ue-display").value.trim(),
             active: !!document.getElementById("mm-ue-active").checked,
+            role: (document.getElementById("mm-ue-role") || {}).value || "member",
             permissions: perms
           }
         }).then(function (res) {
@@ -1729,6 +1744,11 @@
             document.getElementById("mm-ue-username").value = u.username || "";
             document.getElementById("mm-ue-display").value = u.display_name || "";
             document.getElementById("mm-ue-active").checked = !!u.active;
+            var roleSel = document.getElementById("mm-ue-role");
+            if (roleSel) {
+              var role = u.role || "operator";
+              roleSel.value = role === "member" ? "member" : (role === "operator" ? "operator" : "team_admin");
+            }
             var perms = u.permissions || [];
             var grid = document.getElementById("mm-ue-perms");
             if (grid) {

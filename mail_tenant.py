@@ -361,6 +361,28 @@ def ensure_tenant_schema(conn) -> None:
             except Exception:
                 pass
 
+    # Çağrı merkezi: şablon ve gönderim kişiye yazılır. NULL = eski kayıt
+    # (çatı yöneticisi ve süper admin görür; üye görmez). Mevcut satırlar
+    # doldurulmaz — başka firmaların geçmişi yerinde kalır.
+    for table, col in (
+        ("mail_templates", "owner_user_id"),
+        ("mail_campaigns", "actor_user_id"),
+        ("mail_sends", "actor_user_id"),
+    ):
+        cols = _table_columns(conn, table)
+        if not cols:
+            continue
+        if col not in cols:
+            _add_column(conn, table, f"{col} INTEGER")
+        try:
+            execute(conn, f"CREATE INDEX IF NOT EXISTS idx_{table}_{col} ON {table}({col})")
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
     # Bootstrap default tenant
     if not fetchone(conn, "SELECT id FROM mail_tenants WHERE slug = ?", ("makro",)):
         try:
@@ -682,6 +704,245 @@ def require_superadmin(view):
     return wrapped
 
 
+# Çatının tamamını gören roller. operator/owner eski firmalarda durur;
+# onların görünürlüğü değişmez. Yeni çağrı merkezi hesabı member veya team_admin.
+ROOF_WIDE_ROLES = frozenset({"owner", "team_admin", "admin", "operator"})
+_KNOWN_TENANT_ROLES = frozenset({"owner", "team_admin", "admin", "operator", "member"})
+_ROLE_ALIASES = {
+    "ekip_yoneticisi": "team_admin",
+    "ekip-yoneticisi": "team_admin",
+    "teamadmin": "team_admin",
+    "uye": "member",
+    "üye": "member",
+}
+
+
+def normalize_tenant_role(raw, *, default: str = "member") -> str:
+    role = (raw or "").strip().lower().replace(" ", "_")
+    role = _ROLE_ALIASES.get(role, role)
+    if not role:
+        return default
+    if role not in _KNOWN_TENANT_ROLES:
+        raise ValueError("Rol ekip yöneticisi veya üye olmalı.")
+    return role
+
+
+def role_label(role) -> str:
+    role = (role or "").strip().lower()
+    if role == "member":
+        return "Üye"
+    if role == "operator":
+        return "Operatör"
+    if role in ("owner", "team_admin", "admin"):
+        return "Ekip yöneticisi"
+    if role == "superadmin":
+        return "Süper admin"
+    return role or ""
+
+
+def _session_user_id():
+    raw = session.get("mail_user_id")
+    try:
+        return int(raw) if raw else None
+    except (TypeError, ValueError):
+        return None
+
+
+class MailScope:
+    """Kim neyi görür: üye yalnız kendini, ekip yöneticisi ve süper admin çatıyı."""
+
+    __slots__ = ("tenant_id", "member_user_id", "is_superadmin", "actor_user_id", "sees_roof")
+
+    def __init__(self, tenant_id, member_user_id, is_superadmin, actor_user_id, sees_roof):
+        self.tenant_id = tenant_id
+        self.member_user_id = member_user_id
+        self.is_superadmin = is_superadmin
+        self.actor_user_id = actor_user_id
+        self.sees_roof = sees_roof
+
+    @property
+    def must_deny(self) -> bool:
+        if self.is_superadmin:
+            return False
+        if not self.tenant_id:
+            return True
+        if not self.sees_roof and not self.member_user_id:
+            return True
+        return False
+
+
+def mail_scope() -> MailScope:
+    is_sa = bool(session.get("mail_is_superadmin"))
+    tid = current_tenant_id()
+    role = (session.get("mail_role") or "").strip().lower()
+    uid = None if is_sa else _session_user_id()
+    sees_roof = is_sa or role in ROOF_WIDE_ROLES
+    member_id = None if sees_roof else uid
+    return MailScope(tid, member_id, is_sa, uid, sees_roof)
+
+
+def current_actor_user_id():
+    """Şablon/kampanya üstüne yazılacak firma kullanıcısı. Süper adminde yok."""
+    return mail_scope().actor_user_id
+
+
+def _as_int(val):
+    if val is None or val == "":
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def template_in_scope(row, scope: MailScope) -> bool:
+    if not row:
+        return False
+    if scope.is_superadmin and not scope.tenant_id:
+        return True
+    if not scope.tenant_id:
+        return False
+    row_tid = _as_int(row.get("tenant_id") if isinstance(row, dict) else dict(row).get("tenant_id"))
+    if row_tid is None or row_tid != int(scope.tenant_id):
+        return False
+    if scope.member_user_id:
+        owner = _as_int(row.get("owner_user_id") if isinstance(row, dict) else dict(row).get("owner_user_id"))
+        return owner is not None and owner == int(scope.member_user_id)
+    return True
+
+
+def campaign_in_scope(row, scope: MailScope) -> bool:
+    if not row:
+        return False
+    data = row if isinstance(row, dict) else dict(row)
+    if scope.is_superadmin and not scope.tenant_id:
+        return True
+    if not scope.tenant_id:
+        return False
+    row_tid = _as_int(data.get("tenant_id"))
+    if row_tid is None or row_tid != int(scope.tenant_id):
+        return False
+    if scope.member_user_id:
+        actor = _as_int(data.get("actor_user_id"))
+        return actor is not None and actor == int(scope.member_user_id)
+    return True
+
+
+def template_list_filter(scope: MailScope):
+    clauses = []
+    params = []
+    if scope.tenant_id:
+        clauses.append("t.tenant_id = ?")
+        params.append(int(scope.tenant_id))
+    if scope.member_user_id:
+        clauses.append("t.owner_user_id = ?")
+        params.append(int(scope.member_user_id))
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
+
+
+def send_visibility_sql(tenant_id, member_user_id, alias: str = ""):
+    """Gönderim sorgusuna eklenecek AND parçası (başında AND yok).
+
+    Çatı: kampanyası veya kontağı bu firmada olan gönderimler (eski liste kuralı).
+    Üye: ayrıca kendi actor'ı veya kendi kampanyası.
+    İkisi de boşsa (süper admin, firma seçili değil) filtre yok.
+    """
+    a = alias or ""
+    parts = []
+    params = []
+    if tenant_id:
+        parts.append(
+            f"({a}campaign_id IN (SELECT id FROM mail_campaigns WHERE tenant_id = ?)"
+            f" OR {a}contact_id IN (SELECT id FROM mail_contacts WHERE tenant_id = ?))"
+        )
+        params.extend([int(tenant_id), int(tenant_id)])
+    if member_user_id:
+        parts.append(
+            f"({a}actor_user_id = ?"
+            f" OR {a}campaign_id IN (SELECT id FROM mail_campaigns WHERE actor_user_id = ?))"
+        )
+        params.extend([int(member_user_id), int(member_user_id)])
+    return " AND ".join(parts), params
+
+
+def stamp_send_owner(conn, send_id, *, tenant_id=None, actor_user_id=None) -> None:
+    """Yeni gönderim satırına firma ve kişiyi yazar. Geçmiş satırlara dokunmaz."""
+    if not send_id:
+        return
+    cols = _table_columns(conn, "mail_sends")
+    sets = []
+    params = []
+    if tenant_id and "tenant_id" in cols:
+        sets.append("tenant_id = ?")
+        params.append(int(tenant_id))
+    if actor_user_id and "actor_user_id" in cols:
+        sets.append("actor_user_id = ?")
+        params.append(int(actor_user_id))
+    if not sets:
+        return
+    params.append(int(send_id))
+    execute(conn, f"UPDATE mail_sends SET {', '.join(sets)} WHERE id = ?", tuple(params))
+
+
+def annotate_user_labels(conn, rows, id_key="actor_user_id", out_key="actor_label"):
+    ids = []
+    for r in rows or []:
+        n = _as_int(r.get(id_key))
+        if n:
+            ids.append(n)
+    labels = {}
+    if ids:
+        uniq = sorted(set(ids))
+        ph = ",".join(["?"] * len(uniq))
+        try:
+            users = fetchall(
+                conn,
+                f"SELECT id, username, display_name FROM mail_tenant_users WHERE id IN ({ph})",
+                tuple(uniq),
+            ) or []
+            for u in users:
+                d = dict(u)
+                labels[int(d["id"])] = (d.get("display_name") or "").strip() or (d.get("username") or "")
+        except Exception:
+            labels = {}
+    for r in rows or []:
+        n = _as_int(r.get(id_key))
+        r[out_key] = labels.get(n, "") if n else ""
+    return rows
+
+
+def annotate_send_actors(conn, rows):
+    """Gönderim satırında kişi yoksa kampanyanın actor'ını gösterir."""
+    if not rows:
+        return rows
+    need = []
+    for r in rows:
+        if not _as_int(r.get("actor_user_id")) and _as_int(r.get("campaign_id")):
+            need.append(int(r["campaign_id"]))
+    camp_actor = {}
+    if need:
+        uniq = sorted(set(need))
+        ph = ",".join(["?"] * len(uniq))
+        try:
+            found = fetchall(
+                conn,
+                f"SELECT id, actor_user_id FROM mail_campaigns WHERE id IN ({ph})",
+                tuple(uniq),
+            ) or []
+            for c in found:
+                d = dict(c)
+                camp_actor[int(d["id"])] = d.get("actor_user_id")
+        except Exception:
+            camp_actor = {}
+    for r in rows:
+        if not _as_int(r.get("actor_user_id")):
+            cid = _as_int(r.get("campaign_id"))
+            if cid and camp_actor.get(cid):
+                r["actor_user_id"] = camp_actor.get(cid)
+    return annotate_user_labels(conn, rows)
+
+
 def tenant_active(conn, tenant_id: int) -> bool:
     row = fetchone(conn, "SELECT status FROM mail_tenants WHERE id = ?", (tenant_id,))
     return bool(row) and (row["status"] or "") == "active"
@@ -828,6 +1089,7 @@ def create_tenant_user(conn, tenant_id: int, username: str, password: str, *,
     import json
 
     now = iso(utcnow())
+    role = normalize_tenant_role(role, default="owner")
     perms = json.dumps(permissions if permissions is not None else DEFAULT_TENANT_PERMISSIONS)
     return insert_returning_id(
         conn,
@@ -862,7 +1124,7 @@ def list_tenant_users(conn, tenant_id: int):
 
 def update_tenant_user(conn, tenant_id: int, user_id: int, *, username: str | None = None,
                        display_name: str | None = None, active: bool | None = None,
-                       permissions: list | None = None) -> None:
+                       permissions: list | None = None, role: str | None = None) -> None:
     import json
 
     row = fetchone(
@@ -872,6 +1134,12 @@ def update_tenant_user(conn, tenant_id: int, user_id: int, *, username: str | No
     )
     if not row:
         raise ValueError("Kullanıcı bulunamadı.")
+    new_role = row["role"]
+    if role is not None:
+        new_role = normalize_tenant_role(role)
+        # Ekip yöneticisi seçimi, firmanın ilk owner hesabını owner bırakır.
+        if new_role == "team_admin" and (row["role"] or "") == "owner":
+            new_role = "owner"
     new_username = row["username"]
     if username is not None:
         new_username = username.strip().lower()
@@ -892,10 +1160,10 @@ def update_tenant_user(conn, tenant_id: int, user_id: int, *, username: str | No
         conn,
         """
         UPDATE mail_tenant_users
-        SET username = ?, display_name = ?, active = ?, permissions = ?, updated_at = ?
+        SET username = ?, display_name = ?, active = ?, permissions = ?, role = ?, updated_at = ?
         WHERE id = ? AND tenant_id = ?
         """,
-        (new_username, new_display, new_active, new_perms, now, int(user_id), int(tenant_id)),
+        (new_username, new_display, new_active, new_perms, new_role, now, int(user_id), int(tenant_id)),
     )
 
 

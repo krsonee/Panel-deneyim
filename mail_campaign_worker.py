@@ -1218,6 +1218,18 @@ def _process_campaign(campaign_id):
                             inject_tracking=_inject_tracking,
                         )
 
+                    if send_id:
+                        try:
+                            from mail_tenant import stamp_send_owner
+                            stamp_send_owner(
+                                conn,
+                                send_id,
+                                tenant_id=camp.get("tenant_id"),
+                                actor_user_id=camp.get("actor_user_id"),
+                            )
+                        except Exception as stamp_exc:
+                            print(f"⚠️  send owner stamp: {stamp_exc}")
+
                     # Alibaba HESAP kotası mid-batch'te dolduysa domain-özel bir
                     # sorun değil (başka domain denemek işe yaramaz) — bu alıcıyı
                     # kalıcı 'skipped' yapmak yerine 'pending'e geri koy, kampanyayı
