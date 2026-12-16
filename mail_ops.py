@@ -595,7 +595,7 @@ def _smartico_by_contact(conn):
         return {}
 
 
-def campaign_analytics(conn, campaign_id=None, tenant_id=None, created_since=None, date_from=None, date_to=None):
+def campaign_analytics(conn, campaign_id=None, tenant_id=None, created_since=None, date_from=None, date_to=None, actor_user_id=None):
     """Kampanya bazlı open/click/fail + Smartico (register/yatırım/FTD/çekim/bonus).
 
     tenant_id verilirse SADECE o tenant'ın kampanyaları döner — önceden bu
@@ -617,6 +617,9 @@ def campaign_analytics(conn, campaign_id=None, tenant_id=None, created_since=Non
     if tenant_id:
         clauses.append("c.tenant_id = ?")
         params.append(int(tenant_id))
+    if actor_user_id:
+        clauses.append("c.actor_user_id = ?")
+        params.append(int(actor_user_id))
     if created_since:
         clauses.append("c.created_at >= ?")
         params.append(created_since)
@@ -636,6 +639,9 @@ def campaign_analytics(conn, campaign_id=None, tenant_id=None, created_since=Non
             c.id,
             c.name,
             c.status,
+            c.actor_user_id,
+            (SELECT COALESCE(NULLIF(display_name, ''), username, '')
+             FROM mail_tenant_users WHERE id = c.actor_user_id) AS actor_label,
             c.error,
             c.domain_id,
             COALESCE(c.sent_count, 0) AS sent_count,

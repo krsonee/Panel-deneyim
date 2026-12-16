@@ -44,6 +44,7 @@ from mail_tenant import (
     normalize_slug,
     require_mail_login,
     require_superadmin,
+    role_label,
     reset_tenant_user_totp,
     set_data_visible_from,
     set_tenant_user_password,
@@ -350,6 +351,11 @@ def api_me():
         "tenant_id": tid,
         "tenant": tenant,
         "permissions": session.get("mail_permissions") or [],
+        "role": "superadmin" if session.get("mail_is_superadmin") else (session.get("mail_role") or ""),
+        "role_label": "Süper admin" if session.get("mail_is_superadmin") else role_label(session.get("mail_role")),
+        "sees_roof": bool(session.get("mail_is_superadmin")) or (session.get("mail_role") or "") in (
+            "owner", "team_admin", "admin", "operator",
+        ),
     })
 
 
@@ -634,6 +640,7 @@ def platform_patch_tenant_user(tenant_id, user_id):
                 display_name=(data.get("display_name") if "display_name" in data else None),
                 active=(bool(data.get("active")) if "active" in data else None),
                 permissions=(list(perms) if isinstance(perms, list) else None),
+                role=(data.get("role") if "role" in data else None),
             )
             conn.commit()
     except ValueError as exc:
@@ -1321,6 +1328,8 @@ def mail_app():
         is_superadmin=bool(session.get("mail_is_superadmin")),
         display_name=session.get("mail_display_name") or session.get("mail_username"),
         tenant_id=session.get("mail_tenant_id"),
+        role="" if session.get("mail_is_superadmin") else (session.get("mail_role") or ""),
+        role_label="" if session.get("mail_is_superadmin") else role_label(session.get("mail_role")),
     )
 
 

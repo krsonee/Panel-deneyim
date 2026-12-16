@@ -250,6 +250,37 @@ def _rows(rs):
     return [dict(r) for r in (rs or [])]
 
 
+def _scope_or_deny():
+    from mail_tenant import mail_scope
+
+    scope = mail_scope()
+    if scope.must_deny:
+        return scope, (jsonify({"error": "Firma oturumu gerekli."}), 403)
+    return scope, None
+
+
+def _deny_if_template_hidden(row):
+    from mail_tenant import mail_scope, template_in_scope
+
+    scope = mail_scope()
+    if scope.must_deny:
+        return jsonify({"error": "Firma oturumu gerekli."}), 403
+    if not template_in_scope(row, scope):
+        return jsonify({"error": "Bu şablon size ait değil."}), 403
+    return None
+
+
+def _deny_if_campaign_hidden(row):
+    from mail_tenant import campaign_in_scope, mail_scope
+
+    scope = mail_scope()
+    if scope.must_deny:
+        return jsonify({"error": "Firma oturumu gerekli."}), 403
+    if not campaign_in_scope(row, scope):
+        return jsonify({"error": "Bu kampanyaya erişiminiz yok."}), 403
+    return None
+
+
 def _parse_tags(raw):
     if raw is None:
         return []
@@ -3811,7 +3842,7 @@ def _purge_all_mail_domains_once():
         )
 
 
-def _delivery_health_snapshot(conn, tenant_id=None):
+def _delivery_health_snapshot(conn, tenant_id=None, member_user_id=None):
     """Gerçek SMTP mi, stub/simüle mi — son 7 gün özeti (şifre yazmaz).
 
     tenant_id verilirse SADECE o tenant'ın gönderimleri sayılır — önceden bu
@@ -3832,9 +3863,11 @@ def _delivery_health_snapshot(conn, tenant_id=None):
             params.append(status)
         if stub_msgid:
             clauses.append("provider_msg_id LIKE 'stub-%'")
-        if tenant_id:
-            clauses.append("tenant_id = ?")
-            params.append(int(tenant_id))
+        from mail_tenant import send_visibility_sql
+        vis, vis_params = send_visibility_sql(tenant_id, member_user_id)
+        if vis:
+            clauses.append(vis)
+            params.extend(vis_params)
         try:
             return int(scalar(
                 conn,
@@ -3862,9 +3895,11 @@ def _delivery_health_snapshot(conn, tenant_id=None):
         if status:
             clauses.append("status = ?")
             params.append(status)
-        if tenant_id:
-            clauses.append("tenant_id = ?")
-            params.append(int(tenant_id))
+        from mail_tenant import send_visibility_sql
+        vis, vis_params = send_visibility_sql(tenant_id, member_user_id)
+        if vis:
+            clauses.append(vis)
+            params.extend(vis_params)
         try:
             return int(scalar(
                 conn,
@@ -3915,9 +3950,34 @@ def _delivery_health_snapshot(conn, tenant_id=None):
         "note": "Alibaba: limit artışı için ≥%90, mevcut limiti sürdürmek için ≥%80 gerekli.",
     }
     try:
-        import mail_alibaba_report as _ali_rep
-        success_rate["alibaba_confirmed_24h"] = _ali_rep.real_success_rate(conn, since_24, tenant_id=tenant_id)
-        success_rate["alibaba_confirmed_7d"] = _ali_rep.real_success_rate(conn, since, tenant_id=tenant_id)
+        # mail_sends.tenant_id DEFAULT 1 olduğu için onu kullanma. Kampanya veya
+        # kontak firması + (üyeyse) kişi. Ağ çağrısı yok; yalnız yerel real_status.
+        from mail_tenant import send_visibility_sql
+        vis_ali, vis_ali_params = send_visibility_sql(tenant_id, member_user_id)
+
+        def _alibaba_confirmed(since_ts):
+            def _n(extra):
+                clauses = ["CAST(created_at AS TEXT) >= ?"]
+                params = [since_ts]
+                clauses.extend(extra)
+                if vis_ali:
+                    clauses.append(vis_ali)
+                    params.extend(vis_ali_params)
+                return int(scalar(
+                    conn,
+                    f"SELECT COUNT(*) FROM mail_sends WHERE {' AND '.join(clauses)}",
+                    tuple(params),
+                ) or 0)
+
+            delivered = _n(["real_status = 'delivered'"])
+            total = _n(["real_status IS NOT NULL"])
+            submitted = _n(["status IN ('sent','simulated','failed')"])
+            rate = round(100.0 * delivered / total, 2) if total else None
+            coverage = round(100.0 * total / submitted, 1) if submitted else 0
+            return {"delivered": delivered, "total": total, "rate": rate, "coverage": coverage}
+
+        success_rate["alibaba_confirmed_24h"] = _alibaba_confirmed(since_24)
+        success_rate["alibaba_confirmed_7d"] = _alibaba_confirmed(since)
         success_rate["alibaba_confirmed_note"] = (
             "Bu oran Alibaba DirectMail API'sinden çekilen GERÇEK teslimat sonucudur "
             "(konsoldaki oranla aynı kaynak) — yukarıdaki oran ise sadece SMTP kabul "
@@ -3927,10 +3987,12 @@ def _delivery_health_snapshot(conn, tenant_id=None):
         success_rate["alibaba_confirmed_error"] = str(ali_exc)
     samples = []
     try:
-        # to_email göstermek başka firmanın alıcı adreslerini sızdırabilir —
-        # tenant_id verilmişse SADECE o firmanın gönderim örnekleri gelir.
-        sample_where = "WHERE tenant_id = ?" if tenant_id else ""
-        sample_params = (int(tenant_id),) if tenant_id else ()
+        # to_email göstermek başka firmanın veya başka üyenin alıcı adreslerini
+        # sızdırabilir — firma ve (üyeyse) kişi filtresi uygulanır.
+        from mail_tenant import send_visibility_sql
+        vis, vis_params = send_visibility_sql(tenant_id, member_user_id)
+        sample_where = ("WHERE " + vis) if vis else ""
+        sample_params = tuple(vis_params)
         rows = fetchall(
             conn,
             f"""
@@ -4212,21 +4274,20 @@ def create_mailing_blueprint(permission_required):
     # ── Dashboard ──────────────────────────────────────────────
     # (delivery health helper is module-level — see _delivery_health_snapshot)
 
-    def _dashboard_kpi_for_tenant(conn, tid):
+    def _dashboard_kpi_for_tenant(conn, tid, member_user_id=None):
         """Bir tenant (None = platform genel) için dashboard KPI seti.
 
-        tid verilirse TÜM sorgular tenant_id ile filtrelenir — önceden hiçbir
-        filtre yoktu, her firma platformun toplam rakamlarını görüyordu.
+        tid verilirse sorgular o firmayla sınırlanır. member_user_id verilirse
+        şablon, kampanya ve gönderim sayıları yalnız o üyeye aittir — ekip
+        yöneticisi ve süper admin bu argümanı boş bırakır, çatının tamamını görür.
 
         Ayrıca o tenant'a bir data_visible_from kesimi atanmışsa (ve oturum
         superadmin DEĞİLSE) kampanya/gönderim/açılma/tıklama/ivr/suppression
         sayıları SADECE created_at >= kesim olan satırlarla sınırlanır — geçmiş
-        superadmin işlemleri firma kullanıcısına sızmaz. Kontak/şablon/domain
-        sayıları bilerek bu kesimden ayrık tutulur (firma mevcut kontak
-        listesini/şablonlarını görebilmeli).
+        superadmin işlemleri firma kullanıcısına sızmaz. Kontak sayıları
+        bilerek bu kesimden ayrık tutulur.
         """
         tid_clause = " WHERE tenant_id = ?" if tid else ""
-        tid_and = " AND tenant_id = ?" if tid else ""
         tid_params = (int(tid),) if tid else ()
 
         cutoff = _restricted_cutoff(tid, conn=conn)
@@ -4235,16 +4296,49 @@ def create_mailing_blueprint(permission_required):
 
         contacts, contacts_approx = _approx_contact_total(conn, tenant_id=tid)
         active_contacts = contacts
-        templates = scalar(conn, f"SELECT COUNT(*) FROM mail_templates{tid_clause}", tid_params) or 0
-        campaigns = scalar(
-            conn, f"SELECT COUNT(*) FROM mail_campaigns{tid_clause}{cutoff_and}", tid_params + cutoff_params
-        ) or 0
-        if tid:
-            sends_total = scalar(
+        if tid and member_user_id:
+            templates = scalar(
                 conn,
-                f"SELECT COUNT(*) FROM mail_sends WHERE tenant_id = ?{cutoff_and}",
-                tid_params + cutoff_params,
+                "SELECT COUNT(*) FROM mail_templates WHERE tenant_id = ? AND owner_user_id = ?",
+                (int(tid), int(member_user_id)),
             ) or 0
+        else:
+            templates = scalar(conn, f"SELECT COUNT(*) FROM mail_templates{tid_clause}", tid_params) or 0
+        camp_member = ""
+        camp_member_params = ()
+        if tid and member_user_id:
+            camp_member = " AND actor_user_id = ?"
+            camp_member_params = (int(member_user_id),)
+        campaigns = scalar(
+            conn,
+            f"SELECT COUNT(*) FROM mail_campaigns{tid_clause}{camp_member}{cutoff_and}",
+            tid_params + camp_member_params + cutoff_params,
+        ) or 0
+        from mail_tenant import send_visibility_sql
+        vis, vis_params = send_visibility_sql(tid, member_user_id)
+
+        def _scoped_send_count(extra_sql=""):
+            clauses = []
+            params = []
+            if extra_sql:
+                clauses.append(extra_sql)
+            if vis:
+                clauses.append(vis)
+                params.extend(vis_params)
+            if cutoff:
+                clauses.append("created_at >= ?")
+                params.append(cutoff)
+            where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+            return int(scalar(conn, f"SELECT COUNT(*) FROM mail_sends{where}", tuple(params)) or 0)
+
+        if vis:
+            sends_total = _scoped_send_count()
+            sends_real = _scoped_send_count("status = 'sent'")
+            sends_simulated = _scoped_send_count("status = 'simulated'")
+            sends_queued = _scoped_send_count("status = 'queued'")
+            sends_failed = _scoped_send_count("status = 'failed'")
+            opened = _scoped_send_count("opened_at IS NOT NULL")
+            clicked = _scoped_send_count("clicked_at IS NOT NULL")
         elif uses_postgres():
             try:
                 sends_total = int(scalar(
@@ -4255,45 +4349,37 @@ def create_mailing_blueprint(permission_required):
                     sends_total = 0
             except Exception:
                 sends_total = scalar(conn, "SELECT COUNT(*) FROM mail_sends") or 0
+            sends_real = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'sent'") or 0)
+            sends_simulated = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'simulated'") or 0)
+            sends_queued = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'queued'") or 0)
+            sends_failed = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'failed'") or 0)
+            opened = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE opened_at IS NOT NULL") or 0)
+            clicked = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE clicked_at IS NOT NULL") or 0)
         else:
             sends_total = scalar(conn, "SELECT COUNT(*) FROM mail_sends") or 0
-        sends_real = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE status = 'sent'{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
-        sends_simulated = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE status = 'simulated'{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
+            sends_real = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'sent'") or 0)
+            sends_simulated = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'simulated'") or 0)
+            sends_queued = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'queued'") or 0)
+            sends_failed = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE status = 'failed'") or 0)
+            opened = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE opened_at IS NOT NULL") or 0)
+            clicked = int(scalar(conn, "SELECT COUNT(*) FROM mail_sends WHERE clicked_at IS NOT NULL") or 0)
         sends_sim = sends_real + sends_simulated
-        sends_queued = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE status = 'queued'{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
-        sends_failed = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE status = 'failed'{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
-        delivery_health = _delivery_health_snapshot(conn, tenant_id=tid)
-        opened = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE opened_at IS NOT NULL{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
-        clicked = int(scalar(
-            conn, f"SELECT COUNT(*) FROM mail_sends WHERE clicked_at IS NOT NULL{tid_and}{cutoff_and}",
-            tid_params + cutoff_params,
-        ) or 0)
+        delivery_health = _delivery_health_snapshot(
+            conn, tenant_id=tid, member_user_id=member_user_id,
+        )
         try:
-            if tid:
+            if vis:
+                vis_s, vis_s_params = send_visibility_sql(tid, member_user_id, alias="s.")
+                cutoff_s = (" AND s.created_at >= ?" if cutoff else "")
                 link_clicked = int(scalar(
                     conn,
                     f"""
                     SELECT COUNT(DISTINCT cl.send_id) FROM mail_click_links cl
                     JOIN mail_sends s ON s.id = cl.send_id
                     WHERE cl.send_id IS NOT NULL AND COALESCE(cl.click_count, 0) > 0
-                      AND s.tenant_id = ?{cutoff_and.replace('created_at', 's.created_at')}
+                      AND {vis_s}{cutoff_s}
                     """,
-                    tid_params + cutoff_params,
+                    tuple(vis_s_params) + cutoff_params,
                 ) or 0)
             else:
                 link_clicked = int(scalar(
@@ -4339,11 +4425,15 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_DASH)
     def dashboard():
         from flask import session as _sess
-        from mail_tenant import current_tenant_id
 
-        _tid = current_tenant_id()
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        _tid = scope.tenant_id
         with closing(get_db()) as conn:
-            kpi, delivery_health = _dashboard_kpi_for_tenant(conn, _tid)
+            kpi, delivery_health = _dashboard_kpi_for_tenant(
+                conn, _tid, member_user_id=scope.member_user_id,
+            )
             try:
                 from mail_tenant import enrich_domain_public, heal_ready_domains, list_allocated_domains
 
@@ -4431,9 +4521,13 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_DASH, *MAIL_REP)
     def delivery_health():
         """Son gönderimlerin gerçek SMTP mi yoksa stub/simüle mi olduğunu özetler."""
-        from mail_tenant import current_tenant_id
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
         with closing(get_db()) as conn:
-            snap = _delivery_health_snapshot(conn, tenant_id=current_tenant_id())
+            snap = _delivery_health_snapshot(
+                conn, tenant_id=scope.tenant_id, member_user_id=scope.member_user_id,
+            )
         return jsonify(snap)
 
     # ── Contacts / CRM ─────────────────────────────────────────
@@ -5991,22 +6085,26 @@ def create_mailing_blueprint(permission_required):
     @bp.route("/templates", methods=["GET"])
     @mail_perm(*MAIL_TPL)
     def list_templates():
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        from mail_tenant import template_list_filter
+        where, params = template_list_filter(scope)
         with closing(get_db()) as conn:
-            _tid = None
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
-            if _tid:
-                rows = _rows(fetchall(
-                    conn,
-                    "SELECT * FROM mail_templates WHERE tenant_id = ? ORDER BY id DESC",
-                    (int(_tid),),
-                ))
-            else:
-                rows = _rows(fetchall(conn, "SELECT * FROM mail_templates ORDER BY id DESC"))
-        return jsonify({"templates": rows})
+            rows = _rows(fetchall(
+                conn,
+                f"""
+                SELECT t.*, u.username AS owner_username,
+                       COALESCE(NULLIF(u.display_name, ''), u.username, '') AS owner_label
+                FROM mail_templates t
+                LEFT JOIN mail_tenant_users u ON u.id = t.owner_user_id
+                {where}
+                ORDER BY t.id DESC
+                """,
+                tuple(params),
+            ))
+        scope_name = "member" if scope.member_user_id else ("roof" if scope.tenant_id else "platform")
+        return jsonify({"templates": rows, "scope": scope_name})
 
     @bp.route("/templates/reseed", methods=["POST"])
     @mail_perm(*MAIL_TPL)
@@ -6151,16 +6249,27 @@ def create_mailing_blueprint(permission_required):
         html_body = data.get("html_body") or ""
         if not html_body.strip() and text_body.strip():
             html_body = _plain_to_html(text_body)
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
         with closing(get_db()) as conn:
             from database import _table_columns
-            _tid = None
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
+            from mail_tenant import current_actor_user_id
+            _tid = scope.tenant_id
+            _owner = current_actor_user_id()
             tpl_cols = _table_columns(conn, "mail_templates") or set()
-            if _tid and "tenant_id" in tpl_cols:
+            subject = (data.get("subject") or "").strip()
+            if _tid and "tenant_id" in tpl_cols and "owner_user_id" in tpl_cols:
+                tid = insert_returning_id(
+                    conn,
+                    """
+                    INSERT INTO mail_templates
+                    (name, subject, html_body, text_body, created_at, updated_at, tenant_id, owner_user_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (name, subject, html_body, text_body, now, now, int(_tid), _owner),
+                )
+            elif _tid and "tenant_id" in tpl_cols:
                 tid = insert_returning_id(
                     conn,
                     """
@@ -6168,15 +6277,7 @@ def create_mailing_blueprint(permission_required):
                     (name, subject, html_body, text_body, created_at, updated_at, tenant_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        name,
-                        (data.get("subject") or "").strip(),
-                        html_body,
-                        text_body,
-                        now,
-                        now,
-                        int(_tid),
-                    ),
+                    (name, subject, html_body, text_body, now, now, int(_tid)),
                 )
             else:
                 tid = insert_returning_id(
@@ -6185,14 +6286,7 @@ def create_mailing_blueprint(permission_required):
                     INSERT INTO mail_templates (name, subject, html_body, text_body, created_at, updated_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        name,
-                        (data.get("subject") or "").strip(),
-                        html_body,
-                        text_body,
-                        now,
-                        now,
-                    ),
+                    (name, subject, html_body, text_body, now, now),
                 )
             conn.commit()
             row = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (tid,))
@@ -6208,13 +6302,9 @@ def create_mailing_blueprint(permission_required):
             if not row:
                 return jsonify({"error": "Şablon bulunamadı."}), 404
             row = _row(row)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-                if _tid and row.get("tenant_id") and int(row["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Bu şablon başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_template_hidden(row)
+            if hidden:
+                return hidden
             text_body = data.get("text_body") if "text_body" in data else row["text_body"] or ""
             html_body = data.get("html_body") if "html_body" in data else row["html_body"] or ""
             # Basit yazı kaydı: html boşsa veya sync_html istenirse üret
@@ -6247,23 +6337,50 @@ def create_mailing_blueprint(permission_required):
         if not email or not EMAIL_RE.match(email):
             return jsonify({"error": "Geçerli test e-postası girin."}), 400
         domain_id = data.get("domain_id")
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        if not scope.tenant_id:
+            return jsonify({"error": "Süper admin: üstten Aktif tenant seç, sonra tekrar dene."}), 400
         with closing(get_db()) as conn:
             tpl = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (template_id,))
             if not tpl:
                 return jsonify({"error": "Şablon bulunamadı."}), 404
+            tpl = _row(tpl)
+            hidden = _deny_if_template_hidden(tpl)
+            if hidden:
+                return hidden
+            from mail_tenant import (
+                assert_tenant_domain,
+                current_actor_user_id,
+                list_allocated_domains,
+                stamp_send_owner,
+            )
             if not domain_id:
-                raw = get_mail_setting(conn, "default_domain_id", "") or ""
-                try:
-                    domain_id = int(raw) if raw else None
-                except ValueError:
-                    domain_id = None
+                allocated = list_allocated_domains(conn, int(scope.tenant_id)) or []
+                domain_id = allocated[0]["id"] if allocated else None
             if not domain_id:
-                first = fetchone(conn, "SELECT id FROM mail_domains ORDER BY id ASC LIMIT 1")
-                domain_id = first["id"] if first else None
-            contact = {"name": data.get("name") or "Test", "email": email, "phone": ""}
-            # Upsert test contact lightly
-            existing = fetchone(conn, "SELECT id FROM mail_contacts WHERE LOWER(email) = ?", (email,))
+                return jsonify({"error": "Bu firmaya gönderen domain tahsis edilmemiş."}), 400
+            try:
+                domain_id = int(domain_id)
+            except (TypeError, ValueError):
+                return jsonify({"error": "Geçersiz domain."}), 400
+            try:
+                assert_tenant_domain(conn, domain_id, int(scope.tenant_id))
+            except PermissionError as exc:
+                return jsonify({"error": str(exc)}), 403
+            contact = {
+                "name": data.get("name") or "Test",
+                "email": email,
+                "phone": "",
+                "tenant_id": int(scope.tenant_id),
+            }
             now = iso(utcnow())
+            existing = fetchone(
+                conn,
+                "SELECT id FROM mail_contacts WHERE LOWER(email) = ? AND tenant_id = ?",
+                (email, int(scope.tenant_id)),
+            )
             if existing:
                 contact_id = existing["id"]
             else:
@@ -6271,10 +6388,10 @@ def create_mailing_blueprint(permission_required):
                     conn,
                     """
                     INSERT INTO mail_contacts
-                    (email, phone, name, tags, source, unsubscribed, notes, created_at, updated_at)
-                    VALUES (?, '', ?, ?, 'test', 0, '', ?, ?)
+                    (email, phone, name, tags, source, unsubscribed, notes, created_at, updated_at, tenant_id)
+                    VALUES (?, '', ?, ?, 'test', 0, '', ?, ?, ?)
                     """,
-                    (email, contact["name"], _tags_json(["test"]), now, now),
+                    (email, contact["name"], _tags_json(["test"]), now, now, int(scope.tenant_id)),
                 )
             subject = _render_template(tpl["subject"], contact)
             html_body = _render_template(tpl["html_body"] or _plain_to_html(tpl["text_body"] or ""), contact)
@@ -6294,6 +6411,13 @@ def create_mailing_blueprint(permission_required):
                 text_body=text_body,
                 inject_tracking=_inject_tracking,
             )
+            if send_id:
+                stamp_send_owner(
+                    conn,
+                    send_id,
+                    tenant_id=int(scope.tenant_id),
+                    actor_user_id=current_actor_user_id(),
+                )
             links = _rows(fetchall(
                 conn,
                 "SELECT token, dest_url FROM mail_click_links WHERE send_id = ?",
@@ -6321,17 +6445,13 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_TPL)
     def delete_template(template_id):
         with closing(get_db()) as conn:
-            row = fetchone(conn, "SELECT id, tenant_id FROM mail_templates WHERE id = ?", (template_id,))
+            row = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (template_id,))
             if not row:
                 return jsonify({"error": "Şablon bulunamadı."}), 404
             row = _row(row)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-                if _tid and row.get("tenant_id") and int(row["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Bu şablon başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_template_hidden(row)
+            if hidden:
+                return hidden
             # Bu şablonu şu an kullanan aktif/kuyrukta bir kampanya varsa silmeyi
             # engelle (net bir mesajla) — geçmiş/taslak kampanyalar şablon
             # referansından ayrılıp (template_id NULL) silmeye izin verilir.
@@ -6374,29 +6494,36 @@ def create_mailing_blueprint(permission_required):
     def list_campaigns():
         from mail_campaign_worker import is_campaign_running, reconcile_campaign_counts
 
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
         with closing(get_db()) as conn:
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
+            from mail_tenant import annotate_user_labels
+            _tid = scope.tenant_id
+            member_sql = ""
+            member_params = ()
+            if scope.member_user_id:
+                member_sql = " AND actor_user_id = ?"
+                member_params = (int(scope.member_user_id),)
             if _tid:
                 _cutoff = _restricted_cutoff(_tid, conn=conn)
                 if _cutoff:
                     rows = _rows(fetchall(
                         conn,
-                        "SELECT * FROM mail_campaigns WHERE tenant_id = ? AND created_at >= ? "
-                        "ORDER BY id DESC LIMIT 100",
-                        (int(_tid), _cutoff),
+                        "SELECT * FROM mail_campaigns WHERE tenant_id = ? AND created_at >= ?"
+                        f"{member_sql} ORDER BY id DESC LIMIT 100",
+                        (int(_tid), _cutoff) + member_params,
                     ))
                 else:
                     rows = _rows(fetchall(
                         conn,
-                        "SELECT * FROM mail_campaigns WHERE tenant_id = ? ORDER BY id DESC LIMIT 100",
-                        (int(_tid),),
+                        "SELECT * FROM mail_campaigns WHERE tenant_id = ?"
+                        f"{member_sql} ORDER BY id DESC LIMIT 100",
+                        (int(_tid),) + member_params,
                     ))
             else:
                 rows = _rows(fetchall(conn, "SELECT * FROM mail_campaigns ORDER BY id DESC LIMIT 100"))
+            annotate_user_labels(conn, rows)
             repaired = False
             for r in rows:
                 r["recipient_count"] = r.get("total_count") or scalar(
@@ -6539,22 +6666,16 @@ def create_mailing_blueprint(permission_required):
                 only_verified = bool(scrub_cfg.get("scrub_campaign_only_valid"))
             else:
                 only_verified = bool(only_verified)
-            _tid = None
-            try:
-                from mail_tenant import current_tenant_id as _ctid
-                _tid = _ctid()
-            except Exception:
-                _tid = None
-            if not fetchone(conn, "SELECT id FROM mail_templates WHERE id = ?", (template_id,)):
+            scope, denied = _scope_or_deny()
+            if denied:
+                return denied
+            _tid = scope.tenant_id
+            tpl_own = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (template_id,))
+            if not tpl_own:
                 return jsonify({"error": "Şablon bulunamadı."}), 404
-            if _tid:
-                tpl_own = fetchone(
-                    conn,
-                    "SELECT id, tenant_id FROM mail_templates WHERE id = ?",
-                    (template_id,),
-                )
-                if tpl_own and tpl_own.get("tenant_id") and int(tpl_own["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Şablon başka firmaya ait."}), 403
+            hidden_tpl = _deny_if_template_hidden(_row(tpl_own))
+            if hidden_tpl:
+                return hidden_tpl
             from database import _table_columns, migrate_mail_campaigns_pro
             from mail_domain_pick import (
                 ensure_auto_domain_column,
@@ -6604,14 +6725,12 @@ def create_mailing_blueprint(permission_required):
                     return jsonify({"error": "Domain bulunamadı."}), 404
                 if (dict(dom_row).get("purpose") or "bulk").strip().lower() == "tx":
                     return jsonify({"error": "Bu domain OTP. Toplu kampanyada kullanılamaz."}), 400
-                try:
-                    from mail_tenant import assert_tenant_domain
-                    if _tid:
+                from mail_tenant import assert_tenant_domain
+                if _tid:
+                    try:
                         assert_tenant_domain(conn, int(domain_id), int(_tid))
-                except PermissionError as p_exc:
-                    return jsonify({"error": str(p_exc)}), 403
-                except Exception:
-                    pass
+                    except PermissionError as p_exc:
+                        return jsonify({"error": str(p_exc)}), 403
 
             notes_extra = (data.get("notes") or "").strip()
             if auto_domain:
@@ -6701,6 +6820,14 @@ def create_mailing_blueprint(permission_required):
                 )
             if not cid:
                 return jsonify({"error": "Kampanya kaydı yazılamadı (DB)."}), 500
+            from mail_tenant import current_actor_user_id
+            _actor = current_actor_user_id()
+            if _actor and "actor_user_id" in (camp_cols or set()):
+                execute(
+                    conn,
+                    "UPDATE mail_campaigns SET actor_user_id = ? WHERE id = ?",
+                    (int(_actor), int(cid)),
+                )
             try:
                 attach_ids = None
                 if recipient_mode == "selected":
@@ -7158,13 +7285,18 @@ def create_mailing_blueprint(permission_required):
             if not row:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             row = _row(row)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-                if _tid and row.get("tenant_id") and int(row["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(row)
+            if hidden:
+                return hidden
+            if "template_id" in data and data.get("template_id"):
+                tpl_swap = fetchone(
+                    conn, "SELECT * FROM mail_templates WHERE id = ?", (data.get("template_id"),),
+                )
+                if not tpl_swap:
+                    return jsonify({"error": "Şablon bulunamadı."}), 404
+                hidden_tpl = _deny_if_template_hidden(_row(tpl_swap))
+                if hidden_tpl:
+                    return hidden_tpl
             if row["status"] not in ("draft", "scheduled"):
                 return jsonify({"error": "Sadece taslak / zamanlanmış kampanyalar düzenlenebilir."}), 400
             scheduled_raw = data.get("scheduled_at") if "scheduled_at" in data else row.get("scheduled_at")
@@ -7209,17 +7341,13 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_CAMP)
     def delete_campaign(campaign_id):
         with closing(get_db()) as conn:
-            row = fetchone(conn, "SELECT status, tenant_id FROM mail_campaigns WHERE id = ?", (campaign_id,))
+            row = fetchone(conn, "SELECT * FROM mail_campaigns WHERE id = ?", (campaign_id,))
             if not row:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             row = _row(row)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-                if _tid and row.get("tenant_id") and int(row["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(row)
+            if hidden:
+                return hidden
             if row["status"] in ("sending", "queued"):
                 return jsonify({"error": "Gönderimdeki kampanya silinemez — önce iptal edin."}), 400
             try:
@@ -7259,13 +7387,9 @@ def create_mailing_blueprint(permission_required):
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid_guard = current_tenant_id()
-                if _tid_guard and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid_guard):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
             if camp["status"] not in ("draft", "scheduled", "queued"):
                 return jsonify({"error": f"Kampanya durumu uygun değil: {camp['status']}"}), 400
             pending = scalar(
@@ -7428,13 +7552,9 @@ def create_mailing_blueprint(permission_required):
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid_guard = current_tenant_id()
-                if _tid_guard and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid_guard):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
             # 'paused' (elle veya domain auto-pause ile duraklamış) da iptal
             # edilebilmeli — önceden burada YOKTU, frontend'de "İptal" butonu
             # duraklatılmış kampanyalarda görünüyordu ama backend her zaman
@@ -7466,17 +7586,13 @@ def create_mailing_blueprint(permission_required):
     def pause_campaign(campaign_id):
         now = iso(utcnow())
         with closing(get_db()) as conn:
-            camp = fetchone(conn, "SELECT status, tenant_id FROM mail_campaigns WHERE id = ?", (campaign_id,))
+            camp = fetchone(conn, "SELECT * FROM mail_campaigns WHERE id = ?", (campaign_id,))
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid_guard = current_tenant_id()
-                if _tid_guard and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid_guard):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
             if camp["status"] not in ("sending", "queued", "scheduled"):
                 return jsonify({"error": f"Duraklatılamaz: {camp['status']}"}), 400
             execute(
@@ -7503,13 +7619,9 @@ def create_mailing_blueprint(permission_required):
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid_guard = current_tenant_id()
-                if _tid_guard and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid_guard):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
             if camp["status"] != "paused":
                 return jsonify({"error": f"Devam ettirilemez: {camp['status']}"}), 400
             pending = scalar(
@@ -7571,13 +7683,9 @@ def create_mailing_blueprint(permission_required):
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid_guard = current_tenant_id()
-                if _tid_guard and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid_guard):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
             if camp["status"] not in ("done", "error", "cancelled", "paused"):
                 return jsonify({"error": f"Retry için uygun değil: {camp['status']}"}), 400
             failed_n = scalar(
@@ -7660,16 +7768,18 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_REP)
     def report_campaigns():
         from mail_ops import campaign_analytics
-        from mail_tenant import current_tenant_id
         cid = request.args.get("campaign_id")
         date_from = (request.args.get("date_from") or "").strip()[:10] or None
         date_to = (request.args.get("date_to") or "").strip()[:10] or None
-        _tid = current_tenant_id()
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
         with closing(get_db()) as conn:
-            _cutoff = _restricted_cutoff(_tid, conn=conn)
+            _cutoff = _restricted_cutoff(scope.tenant_id, conn=conn)
             rows = campaign_analytics(
-                conn, int(cid) if cid else None, tenant_id=_tid, created_since=_cutoff,
-                date_from=date_from, date_to=date_to,
+                conn, int(cid) if cid else None, tenant_id=scope.tenant_id,
+                created_since=_cutoff, date_from=date_from, date_to=date_to,
+                actor_user_id=scope.member_user_id,
             )
         return jsonify({"campaigns": rows})
 
@@ -7699,33 +7809,32 @@ def create_mailing_blueprint(permission_required):
             since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
             end = datetime.now(timezone.utc).date()
         until = (end + timedelta(days=1)).isoformat()
-        from mail_tenant import current_tenant_id
-        _tid = current_tenant_id()
-        # tenant_id verilmişse (tenant login VEYA superadmin impersonate) SADECE o
-        # firmanın gönderimleri sayılır — önceden filtre yoktu, her firma platform
-        # genelindeki açılma/tıklama grafiğini görebiliyordu.
-        tid_clause = " AND tenant_id = ?" if _tid else ""
-        tid_params = (int(_tid),) if _tid else ()
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        from mail_tenant import send_visibility_sql
+        vis, vis_params = send_visibility_sql(scope.tenant_id, scope.member_user_id)
+        vis_and = (" AND " + vis) if vis else ""
         with closing(get_db()) as conn:
             opens = fetchall(
                 conn,
                 f"""
                 SELECT substr(CAST(opened_at AS TEXT), 1, 10) AS d, COUNT(*) AS n
                 FROM mail_sends
-                WHERE opened_at IS NOT NULL AND CAST(opened_at AS TEXT) >= ? AND CAST(opened_at AS TEXT) < ?{tid_clause}
+                WHERE opened_at IS NOT NULL AND CAST(opened_at AS TEXT) >= ? AND CAST(opened_at AS TEXT) < ?{vis_and}
                 GROUP BY 1 ORDER BY 1
                 """,
-                (since, until) + tid_params,
+                (since, until) + tuple(vis_params),
             )
             clicks = fetchall(
                 conn,
                 f"""
                 SELECT substr(CAST(clicked_at AS TEXT), 1, 10) AS d, COUNT(*) AS n
                 FROM mail_sends
-                WHERE clicked_at IS NOT NULL AND CAST(clicked_at AS TEXT) >= ? AND CAST(clicked_at AS TEXT) < ?{tid_clause}
+                WHERE clicked_at IS NOT NULL AND CAST(clicked_at AS TEXT) >= ? AND CAST(clicked_at AS TEXT) < ?{vis_and}
                 GROUP BY 1 ORDER BY 1
                 """,
-                (since, until) + tid_params,
+                (since, until) + tuple(vis_params),
             )
         open_map = {str(r["d"]): int(r["n"] or 0) for r in (opens or [])}
         click_map = {str(r["d"]): int(r["n"] or 0) for r in (clicks or [])}
@@ -7754,27 +7863,18 @@ def create_mailing_blueprint(permission_required):
             limit = 500
         status_filter = (request.args.get("status") or "").strip().lower()
         with closing(get_db()) as conn:
-            camp = fetchone(
-                conn,
-                "SELECT id, name, tag_filter, status, total_count, tenant_id, created_at "
-                "FROM mail_campaigns WHERE id = ?",
-                (campaign_id,),
-            )
+            camp = fetchone(conn, "SELECT * FROM mail_campaigns WHERE id = ?", (campaign_id,))
             if not camp:
                 return jsonify({"error": "Kampanya bulunamadı."}), 404
             camp = _row(camp)
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-                if _tid and camp.get("tenant_id") and int(camp["tenant_id"]) != int(_tid):
-                    return jsonify({"error": "Bu kampanya başka firmaya ait."}), 403
-                # Kesim korumasi: ID tahmin ederek eski (kesim tarihinden onceki)
-                # bir kampanyanin alicilarina dogrudan ulasilmasin.
-                _cutoff = _restricted_cutoff(_tid, conn=conn)
-                if _cutoff and camp.get("created_at") and str(camp["created_at"]) < str(_cutoff):
-                    return jsonify({"error": "Bu kampanya artık görüntülenemiyor."}), 403
-            except Exception:
-                pass
+            hidden = _deny_if_campaign_hidden(camp)
+            if hidden:
+                return hidden
+            from mail_tenant import current_tenant_id
+            _tid = current_tenant_id()
+            _cutoff = _restricted_cutoff(_tid, conn=conn)
+            if _cutoff and camp.get("created_at") and str(camp["created_at"]) < str(_cutoff):
+                return jsonify({"error": "Bu kampanya artık görüntülenemiyor."}), 403
             where = ["r.campaign_id = ?"]
             params = [campaign_id]
             if status_filter:
@@ -8030,21 +8130,19 @@ def create_mailing_blueprint(permission_required):
             limit = min(int(request.args.get("limit") or 200), 1000)
         except (TypeError, ValueError):
             limit = 200
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        from mail_tenant import annotate_send_actors, send_visibility_sql
         with closing(get_db()) as conn:
             sql = "SELECT * FROM mail_sends WHERE 1=1"
             params = []
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
-            if _tid:
-                sql += (
-                    " AND (campaign_id IN (SELECT id FROM mail_campaigns WHERE tenant_id = ?)"
-                    " OR contact_id IN (SELECT id FROM mail_contacts WHERE tenant_id = ?))"
-                )
-                params.extend([int(_tid), int(_tid)])
-                _cutoff = _restricted_cutoff(_tid, conn=conn)
+            vis, vis_params = send_visibility_sql(scope.tenant_id, scope.member_user_id)
+            if vis:
+                sql += " AND " + vis
+                params.extend(vis_params)
+            if scope.tenant_id:
+                _cutoff = _restricted_cutoff(scope.tenant_id, conn=conn)
                 if _cutoff:
                     sql += " AND created_at >= ?"
                     params.append(_cutoff)
@@ -8064,7 +8162,9 @@ def create_mailing_blueprint(permission_required):
             sql += " ORDER BY id DESC LIMIT ?"
             params.append(limit)
             rows = _rows(fetchall(conn, sql, tuple(params)))
-        return jsonify({"sends": rows, "count": len(rows)})
+            annotate_send_actors(conn, rows)
+        scope_name = "member" if scope.member_user_id else ("roof" if scope.tenant_id else "platform")
+        return jsonify({"sends": rows, "count": len(rows), "scope": scope_name})
 
     @bp.route("/reports/kpi", methods=["GET"])
     @mail_perm(*MAIL_REP)
@@ -8108,20 +8208,14 @@ def create_mailing_blueprint(permission_required):
                 return None if cur <= 0 else 100.0
             return round(((cur - prev) / prev) * 100, 1)
 
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        from mail_tenant import send_visibility_sql
         with closing(get_db()) as conn:
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
-            tenant_clause = ""
-            tenant_params = ()
-            if _tid:
-                tenant_clause = (
-                    " WHERE (campaign_id IN (SELECT id FROM mail_campaigns WHERE tenant_id = ?)"
-                    " OR contact_id IN (SELECT id FROM mail_contacts WHERE tenant_id = ?))"
-                )
-                tenant_params = (int(_tid), int(_tid))
+            vis, vis_params = send_visibility_sql(scope.tenant_id, scope.member_user_id)
+            tenant_clause = (" WHERE " + vis) if vis else ""
+            tenant_params = tuple(vis_params)
             current = _period_counts(conn, tenant_clause, tenant_params, d_from, d_to)
             previous = _period_counts(conn, tenant_clause, tenant_params, prev_from, prev_to)
         change = {k: _pct_change(current[k], previous[k]) for k in current}
@@ -8135,23 +8229,18 @@ def create_mailing_blueprint(permission_required):
     def reports_summary():
         date_from = (request.args.get("date_from") or "").strip()[:10]
         date_to = (request.args.get("date_to") or "").strip()[:10]
+        scope, denied = _scope_or_deny()
+        if denied:
+            return denied
+        from mail_tenant import annotate_send_actors, send_visibility_sql
         with closing(get_db()) as conn:
-            try:
-                from mail_tenant import current_tenant_id
-                _tid = current_tenant_id()
-            except Exception:
-                _tid = None
-            tenant_clause = ""
-            tenant_params = ()
-            if _tid:
-                tenant_clause = (
-                    " WHERE (campaign_id IN (SELECT id FROM mail_campaigns WHERE tenant_id = ?)"
-                    " OR contact_id IN (SELECT id FROM mail_contacts WHERE tenant_id = ?))"
-                )
-                tenant_params = (int(_tid), int(_tid))
-                _cutoff = _restricted_cutoff(_tid, conn=conn)
+            vis, vis_params = send_visibility_sql(scope.tenant_id, scope.member_user_id)
+            tenant_clause = (" WHERE " + vis) if vis else ""
+            tenant_params = tuple(vis_params)
+            if scope.tenant_id:
+                _cutoff = _restricted_cutoff(scope.tenant_id, conn=conn)
                 if _cutoff:
-                    tenant_clause += " AND created_at >= ?"
+                    tenant_clause += (" AND" if tenant_clause else " WHERE") + " created_at >= ?"
                     tenant_params = tenant_params + (_cutoff,)
             if date_from:
                 tenant_clause += (" WHERE" if not tenant_clause else " AND") + " CAST(created_at AS TEXT) >= ?"
@@ -8176,6 +8265,7 @@ def create_mailing_blueprint(permission_required):
                 f"SELECT * FROM mail_sends{tenant_clause} ORDER BY id DESC LIMIT 20",
                 tenant_params,
             ))
+            annotate_send_actors(conn, recent)
         return jsonify({
             "by_status": by_status,
             "by_channel": by_channel,

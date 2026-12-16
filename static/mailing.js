@@ -2677,7 +2677,7 @@
     if (mailTplListFilter === "html") list = list.filter(mailTplIsHtml);
     else if (mailTplListFilter === "text") list = list.filter(function (t) { return !mailTplIsHtml(t); });
     if (!list.length) {
-      tbody.innerHTML = '<tr><td colspan="5" class="empty">' +
+      tbody.innerHTML = '<tr><td colspan="6" class="empty">' +
         (mailTemplates.length ? "Bu filtrede şablon yok" : "Şablon yok") + "</td></tr>";
       return;
     }
@@ -2686,10 +2686,12 @@
       var badge = isHtml
         ? '<span class="mail-tpl-badge is-html">HTML</span>'
         : '<span class="mail-tpl-badge is-text">Yazı</span>';
+      var owner = t.owner_label || t.owner_username || "Çatı";
       return "<tr>" +
         "<td>" + badge + "</td>" +
         "<td><strong>" + esc(t.name) + "</strong></td>" +
         "<td>" + esc(t.subject) + "</td>" +
+        "<td>" + esc(owner) + "</td>" +
         "<td>" + esc(fmtTime(t.updated_at)) + "</td>" +
         '<td style="white-space:nowrap;">' +
         mmIconBtn("mail-view-tpl", "Görüntüle", "eye", 'data-id="' + t.id + '"') + " " +
@@ -2706,7 +2708,10 @@
       var nHtml = mailTemplates.filter(mailTplIsHtml).length;
       var nText = mailTemplates.length - nHtml;
       var hint = document.getElementById("mail-tpl-list-hint");
-      if (hint) hint.textContent = mailTemplates.length + " şablon · " + nHtml + " HTML · " + nText + " yazı";
+      var scopeNote = "";
+      if (res && res.data && res.data.scope === "member") scopeNote = " · yalnız senin şablonların";
+      else if (res && res.data && res.data.scope === "roof") scopeNote = " · tüm ekip";
+      if (hint) hint.textContent = mailTemplates.length + " şablon · " + nHtml + " HTML · " + nText + " yazı" + scopeNote;
     });
   }
 
@@ -3286,13 +3291,13 @@
       var tbody = document.getElementById("mail-camp-table");
       if (!tbody) return;
       if (!res || !res.ok) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">Yüklenemedi</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">Yüklenemedi</td></tr>';
         return;
       }
       var rows = res.data.campaigns || [];
       mailEnsureCampPoll(rows);
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="empty">Kampanya yok</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="empty">Kampanya yok</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map(function (c) {
@@ -3337,6 +3342,7 @@
             (c.error ? ('<div class="muted" style="font-size:0.68rem;color:var(--rose);">' +
               esc(String(c.error).replace(/^\[quota_stop\]\s*/, "")) + "</div>") : "") +
           "</td>" +
+          "<td>" + esc(c.actor_label || "—") + "</td>" +
           "<td>" + mmStatusBadge(mailCampStatusLabel(c.status, c.error)) + "</td>" +
           "<td>" + mailCampProgressHtml(c) + "</td>" +
           "<td>" + tagLine + '<div class="muted" style="font-size:0.68rem;">' + esc(rate) + "</div></td>" +
@@ -3652,7 +3658,7 @@
       if (atbody) {
         var camps = (analyticsRes && analyticsRes.ok && analyticsRes.data.campaigns) || [];
         if (!camps.length) {
-          atbody.innerHTML = '<tr><td colspan="16" class="empty">Kampanya yok</td></tr>';
+          atbody.innerHTML = '<tr><td colspan="17" class="empty">Kampanya yok</td></tr>';
         } else {
           atbody.innerHTML = camps.map(function (c) {
             var warn = "";
@@ -3679,6 +3685,7 @@
             }
             return "<tr>" +
               "<td>" + esc(c.name) + warn + errHtml + "</td>" +
+              "<td>" + esc(c.actor_label || "—") + "</td>" +
               "<td>" + mmStatusBadge(mailCampStatusLabel(c.status)) + "</td>" +
               "<td>" + fmtNum(c.recipient_count != null ? c.recipient_count : c.total_count) + "</td>" +
               "<td>" + delivCell + "</td>" +
@@ -3703,13 +3710,14 @@
       if (!tbody) return;
       var rows = (sendsRes && sendsRes.ok && sendsRes.data.sends) || [];
       if (!rows.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="empty">Gönderim yok</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="empty">Gönderim yok</td></tr>';
         return;
       }
       tbody.innerHTML = rows.map(function (s) {
         var err = (s.error || "").trim();
         return "<tr>" +
           "<td>" + esc(fmtTime(s.created_at)) + "</td>" +
+          "<td>" + esc(s.actor_label || "—") + "</td>" +
           "<td>" + esc(s.channel) + "</td>" +
           "<td>" + esc(s.to_email) + "</td>" +
           "<td>" + esc(s.subject) + "</td>" +
