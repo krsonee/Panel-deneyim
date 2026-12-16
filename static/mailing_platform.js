@@ -1448,6 +1448,9 @@
                 ? ("Tenant #" + tid + (t ? " (" + t.slug + ")" : "") + " seçildi")
                 : "Tümü (genel) — tüm firmaların rakamları";
             }
+            if (window.MakroMailing && window.MakroMailing.onTenantChanged) {
+              window.MakroMailing.onTenantChanged();
+            }
             if (window.MakroMailing && window.MakroMailing.refreshImports) {
               window.MakroMailing.refreshImports();
             } else if (window.MakroMailing && typeof window.MakroMailing.onShow === "function") {

@@ -6254,9 +6254,17 @@ def create_mailing_blueprint(permission_required):
             return denied
         with closing(get_db()) as conn:
             from database import _table_columns
-            from mail_tenant import current_actor_user_id
+            from mail_tenant import resolve_template_owner
             _tid = scope.tenant_id
-            _owner = current_actor_user_id()
+            try:
+                _owner = resolve_template_owner(
+                    conn, scope, data.get("owner_user_id"),
+                    explicit=("owner_user_id" in data), creating=True,
+                )
+            except PermissionError as exc:
+                return jsonify({"error": str(exc)}), 403
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
             tpl_cols = _table_columns(conn, "mail_templates") or set()
             subject = (data.get("subject") or "").strip()
             if _tid and "tenant_id" in tpl_cols and "owner_user_id" in tpl_cols:
@@ -6305,25 +6313,39 @@ def create_mailing_blueprint(permission_required):
             hidden = _deny_if_template_hidden(row)
             if hidden:
                 return hidden
+            from database import _table_columns
+            from mail_tenant import OwnerUnchanged, mail_scope, resolve_template_owner
+            try:
+                new_owner = resolve_template_owner(
+                    conn, mail_scope(), data.get("owner_user_id"),
+                    explicit=("owner_user_id" in data), creating=False,
+                )
+            except PermissionError as exc:
+                return jsonify({"error": str(exc)}), 403
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
             text_body = data.get("text_body") if "text_body" in data else row["text_body"] or ""
             html_body = data.get("html_body") if "html_body" in data else row["html_body"] or ""
             # Basit yazı kaydı: html boşsa veya sync_html istenirse üret
             if data.get("sync_html_from_text") or (not (html_body or "").strip() and (text_body or "").strip()):
                 html_body = _plain_to_html(text_body)
+            sets = ["name = ?", "subject = ?", "html_body = ?", "text_body = ?", "updated_at = ?"]
+            params = [
+                (data.get("name") if "name" in data else row["name"]).strip(),
+                (data.get("subject") if "subject" in data else row["subject"] or "").strip(),
+                html_body,
+                text_body,
+                now,
+            ]
+            tpl_cols = _table_columns(conn, "mail_templates") or set()
+            if not isinstance(new_owner, OwnerUnchanged) and "owner_user_id" in tpl_cols:
+                sets.append("owner_user_id = ?")
+                params.append(new_owner)
+            params.append(template_id)
             execute(
                 conn,
-                """
-                UPDATE mail_templates SET name = ?, subject = ?, html_body = ?, text_body = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    (data.get("name") if "name" in data else row["name"]).strip(),
-                    (data.get("subject") if "subject" in data else row["subject"] or "").strip(),
-                    html_body,
-                    text_body,
-                    now,
-                    template_id,
-                ),
+                f"UPDATE mail_templates SET {', '.join(sets)} WHERE id = ?",
+                tuple(params),
             )
             conn.commit()
             row = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (template_id,))
