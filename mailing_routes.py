@@ -3950,9 +3950,34 @@ def _delivery_health_snapshot(conn, tenant_id=None, member_user_id=None):
         "note": "Alibaba: limit artışı için ≥%90, mevcut limiti sürdürmek için ≥%80 gerekli.",
     }
     try:
-        import mail_alibaba_report as _ali_rep
-        success_rate["alibaba_confirmed_24h"] = _ali_rep.real_success_rate(conn, since_24, tenant_id=tenant_id)
-        success_rate["alibaba_confirmed_7d"] = _ali_rep.real_success_rate(conn, since, tenant_id=tenant_id)
+        # mail_sends.tenant_id DEFAULT 1 olduğu için onu kullanma. Kampanya veya
+        # kontak firması + (üyeyse) kişi. Ağ çağrısı yok; yalnız yerel real_status.
+        from mail_tenant import send_visibility_sql
+        vis_ali, vis_ali_params = send_visibility_sql(tenant_id, member_user_id)
+
+        def _alibaba_confirmed(since_ts):
+            def _n(extra):
+                clauses = ["CAST(created_at AS TEXT) >= ?"]
+                params = [since_ts]
+                clauses.extend(extra)
+                if vis_ali:
+                    clauses.append(vis_ali)
+                    params.extend(vis_ali_params)
+                return int(scalar(
+                    conn,
+                    f"SELECT COUNT(*) FROM mail_sends WHERE {' AND '.join(clauses)}",
+                    tuple(params),
+                ) or 0)
+
+            delivered = _n(["real_status = 'delivered'"])
+            total = _n(["real_status IS NOT NULL"])
+            submitted = _n(["status IN ('sent','simulated','failed')"])
+            rate = round(100.0 * delivered / total, 2) if total else None
+            coverage = round(100.0 * total / submitted, 1) if submitted else 0
+            return {"delivered": delivered, "total": total, "rate": rate, "coverage": coverage}
+
+        success_rate["alibaba_confirmed_24h"] = _alibaba_confirmed(since_24)
+        success_rate["alibaba_confirmed_7d"] = _alibaba_confirmed(since)
         success_rate["alibaba_confirmed_note"] = (
             "Bu oran Alibaba DirectMail API'sinden çekilen GERÇEK teslimat sonucudur "
             "(konsoldaki oranla aynı kaynak) — yukarıdaki oran ise sadece SMTP kabul "
@@ -6420,7 +6445,7 @@ def create_mailing_blueprint(permission_required):
     @mail_perm(*MAIL_TPL)
     def delete_template(template_id):
         with closing(get_db()) as conn:
-            row = fetchone(conn, "SELECT id, tenant_id FROM mail_templates WHERE id = ?", (template_id,))
+            row = fetchone(conn, "SELECT * FROM mail_templates WHERE id = ?", (template_id,))
             if not row:
                 return jsonify({"error": "Şablon bulunamadı."}), 404
             row = _row(row)

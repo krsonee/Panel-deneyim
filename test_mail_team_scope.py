@@ -23,6 +23,7 @@ database.DB_PATH = Path(_TMP) / "team.sqlite"
 import mailing_app  # noqa: E402
 from database import (  # noqa: E402
     ensure_mail_sends_real_status_columns,
+    execute,
     fetchone,
     get_db,
     insert_returning_id,
@@ -339,6 +340,23 @@ def test_member_team_admin_and_superadmin_scopes():
     page = client.get("/app")
     assert page.status_code == 200
     assert "Üye" in page.get_data(as_text=True)
+    with get_db() as conn:
+        execute(
+            conn,
+            "UPDATE mail_sends SET real_status = 'delivered' "
+            "WHERE to_email IN ('ayse@ornek.test','mehmet@ornek.test','ali@ornek.test')",
+        )
+        conn.commit()
+    confirmed = client.get("/api/mailing/delivery-health").get_json()["success_rate"]["alibaba_confirmed_7d"]
+    assert confirmed["delivered"] == 1
+    own_del = client.delete(f"/api/mailing/templates/{new_id}")
+    assert own_del.status_code == 200, own_del.get_json()
+    assert client.delete(f"/api/mailing/templates/{data['tpl_b']}").status_code == 403
+    with get_db() as conn:
+        assert fetchone(conn, "SELECT id FROM mail_templates WHERE id = ?", (new_id,)) is None
+        assert fetchone(
+            conn, "SELECT name FROM mail_templates WHERE id = ?", (data["tpl_b"],)
+        )["name"] == "Mehmet şablonu"
 
     _login(
         client, tenant_id=data["roof"], user_id=data["admin_id"], role="team_admin",
@@ -349,6 +367,8 @@ def test_member_team_admin_and_superadmin_scopes():
     assert "ali@ornek.test" not in roof_emails
     roof_kpi = client.get("/api/mailing/reports/kpi").get_json()["current"]["gonderilen"]
     assert roof_kpi == 3
+    roof_confirmed = client.get("/api/mailing/delivery-health").get_json()["success_rate"]["alibaba_confirmed_7d"]
+    assert roof_confirmed["delivered"] == 2
     roof_opened = sum(client.get("/api/mailing/reports/engagement-timeline?days=7").get_json()["opens"])
     assert roof_opened == 2
     admin_page = client.get("/app")
@@ -370,6 +390,8 @@ def test_member_team_admin_and_superadmin_scopes():
     assert denied_camp.status_code == 403, denied_camp.get_json()
 
     _login(client, tenant_id=None, user_id=None, role="superadmin", username="root", superadmin=True)
+    platform_confirmed = client.get("/api/mailing/delivery-health").get_json()["success_rate"]["alibaba_confirmed_7d"]
+    assert platform_confirmed["delivered"] == 3
     made = client.post(
         f"/api/platform/tenants/{data['roof']}/users",
         json={"username": "yeniuye", "password": "yeni-sifre-1", "display_name": "Yeni", "role": "member"},
