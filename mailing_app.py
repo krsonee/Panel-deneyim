@@ -42,12 +42,15 @@ from mail_tenant import (
     list_allocated_domains,
     list_tenant_users,
     normalize_slug,
+    purge_tenant_member,
     require_mail_login,
     require_superadmin,
     ROOF_ADMIN_ROLES,
     role_label,
     reset_tenant_user_totp,
     set_data_visible_from,
+    set_tenant_member_active,
+    set_tenant_member_password,
     set_tenant_user_password,
     tenant_active,
     update_tenant_user,
@@ -719,10 +722,10 @@ def _roof_manager_tenant():
     is_sa = bool(session.get("mail_is_superadmin"))
     role = (session.get("mail_role") or "").strip().lower()
     if not is_sa and role not in ROOF_ADMIN_ROLES:
-        return None, (jsonify({"error": "Üye hesabı açmak için ekip yöneticisi gerekir."}), 403)
+        return None, (jsonify({"error": "Üye hesabını yönetmek için ekip yöneticisi gerekir."}), 403)
     tid = current_tenant_id()
     if not tid:
-        return None, (jsonify({"error": "Üstten firma seç, sonra üye ekle."}), 400)
+        return None, (jsonify({"error": "Üstten firma seç, sonra üye işlemi yap."}), 400)
     if not is_sa:
         with closing(get_db()) as conn:
             if not tenant_active(conn, int(tid)):
@@ -783,6 +786,75 @@ def team_create_member():
     except Exception as exc:
         return jsonify({"error": f"Oluşturulamadı: {exc}"}), 400
     return jsonify({"ok": True, "user_id": uid, "username": username, "role": "member"}), 201
+
+
+def _team_member_call(user_id: int, action):
+    """Çatı yöneticisi veya süper admin, seçili çatının üyesine işlem yapar."""
+    tid, err = _roof_manager_tenant()
+    if err:
+        return err
+    try:
+        with closing(get_db()) as conn:
+            payload = action(conn, tid)
+            conn.commit()
+    except PermissionError as exc:
+        return jsonify({"error": str(exc)}), 403
+    except ValueError as exc:
+        msg = str(exc)
+        return jsonify({"error": msg}), (404 if "bulunamadı" in msg else 400)
+    except Exception as exc:
+        return jsonify({"error": f"İşlem yapılamadı: {exc}"}), 400
+    return jsonify(payload)
+
+
+@app.post("/api/mailing/team/members/<int:user_id>/password")
+@require_mail_login
+def team_set_member_password(user_id):
+    """Üyenin şifresini yeniler. Üye bir sonraki girişte kendi şifresini seçer."""
+    data = request.get_json(silent=True) or {}
+    new_password = data.get("password") or ""
+
+    def act(conn, tid):
+        set_tenant_member_password(conn, tid, user_id, new_password, force_change=True)
+        return {"ok": True}
+
+    return _team_member_call(user_id, act)
+
+
+@app.post("/api/mailing/team/members/<int:user_id>/close")
+@require_mail_login
+def team_close_member(user_id):
+    """Girişi kapatır. Hesap satırı ve gönderim geçmişi durur."""
+
+    def act(conn, tid):
+        set_tenant_member_active(conn, tid, user_id, False)
+        return {"ok": True, "active": False}
+
+    return _team_member_call(user_id, act)
+
+
+@app.post("/api/mailing/team/members/<int:user_id>/open")
+@require_mail_login
+def team_open_member(user_id):
+    """Kapatılmış üye girişini yeniden açar."""
+
+    def act(conn, tid):
+        set_tenant_member_active(conn, tid, user_id, True)
+        return {"ok": True, "active": True}
+
+    return _team_member_call(user_id, act)
+
+
+@app.delete("/api/mailing/team/members/<int:user_id>")
+@require_mail_login
+def team_delete_member(user_id):
+    """Üye hesabını siler. Gönderim, kampanya ve şablon satırları kalır."""
+
+    def act(conn, tid):
+        purge_tenant_member(conn, tid, user_id)
+        return {"ok": True}
+
+    return _team_member_call(user_id, act)
 
 
 @app.get("/api/platform/domains")

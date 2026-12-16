@@ -2747,20 +2747,44 @@
     if (!tbody) return;
     if (!res || !res.ok) {
       var err = (res && res.data && res.data.error) || "Üyeler alınamadı";
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">' + esc(err) + "</td></tr>";
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">' + esc(err) + "</td></tr>";
       if (hint && res && res.data && res.data.error) hint.textContent = res.data.error;
       return;
     }
     var rows = res.data.users || [];
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="4" class="empty">Henüz üye yok</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="5" class="empty">Henüz üye yok</td></tr>';
       return;
     }
     tbody.innerHTML = rows.map(function (u) {
-      return "<tr><td><strong>" + esc(u.username) + "</strong></td><td>" +
+      var who = esc(u.username);
+      var accessBtn = u.active
+        ? '<button type="button" class="btn btn-sm mail-team-close" data-id="' + u.id +
+          '" data-username="' + who + '">Girişi kapat</button>'
+        : '<button type="button" class="btn btn-sm mail-team-open" data-id="' + u.id +
+          '" data-username="' + who + '">Girişi aç</button>';
+      return "<tr><td><strong>" + who + "</strong></td><td>" +
         esc(u.display_name || "—") + "</td><td>" + esc(u.role_label || "Üye") +
-        "</td><td>" + (u.active ? "Aktif" : "Pasif") + "</td></tr>";
+        "</td><td>" + (u.active ? "Aktif" : "Kapalı") + "</td>" +
+        '<td style="white-space:nowrap;">' +
+        '<button type="button" class="btn btn-sm mail-team-password" data-id="' + u.id +
+        '" data-username="' + who + '">Şifre değiştir</button> ' +
+        accessBtn + " " +
+        '<button type="button" class="btn btn-sm btn-danger mail-team-delete" data-id="' + u.id +
+        '" data-username="' + who + '">Hesabı sil</button>' +
+        "</td></tr>";
     }).join("");
+  }
+
+  function mailTeamFinish(res, okMsg, failMsg) {
+    if (!res || !res.ok) {
+      mailToast((res && res.data && res.data.error) || failMsg);
+      return;
+    }
+    mailToast(okMsg);
+    mailTeamMembers = null;
+    mailTeamMembersTenant = null;
+    mailLoadTeamMembers();
   }
 
   function mailLoadTeamMembers() {
@@ -4546,6 +4570,61 @@
     });
 
     document.addEventListener("click", function (e) {
+      var teamPw = e.target.closest(".mail-team-password");
+      if (teamPw) {
+        var pwName = teamPw.getAttribute("data-username") || "üye";
+        var pwId = teamPw.getAttribute("data-id");
+        var nextPw = prompt("«" + pwName + "» için yeni şifre (en az 8 karakter):", "");
+        if (nextPw == null) return;
+        if (String(nextPw).length < 8) {
+          mailToast("Şifre en az 8 karakter olmalı.");
+          return;
+        }
+        mailApi("/api/mailing/team/members/" + pwId + "/password", {
+          method: "POST",
+          body: { password: nextPw }
+        }).then(function (res) {
+          if (!res || !res.ok) {
+            mailToast((res && res.data && res.data.error) || "Şifre güncellenemedi");
+            return;
+          }
+          mailToast(pwName + " şifresi güncellendi. İlk girişte yenilemesi istenir.");
+        });
+        return;
+      }
+      var teamClose = e.target.closest(".mail-team-close");
+      if (teamClose) {
+        var closeName = teamClose.getAttribute("data-username") || "üye";
+        if (!confirm("«" + closeName + "» girişi kapatılsın mı? Bu hesap panele giremez. Gönderim geçmişi durur.")) return;
+        mailApi("/api/mailing/team/members/" + teamClose.getAttribute("data-id") + "/close", {
+          method: "POST"
+        }).then(function (res) {
+          mailTeamFinish(res, closeName + " girişi kapatıldı.", "Giriş kapatılamadı");
+        });
+        return;
+      }
+      var teamOpen = e.target.closest(".mail-team-open");
+      if (teamOpen) {
+        var openName = teamOpen.getAttribute("data-username") || "üye";
+        if (!confirm("«" + openName + "» girişi tekrar açılsın mı?")) return;
+        mailApi("/api/mailing/team/members/" + teamOpen.getAttribute("data-id") + "/open", {
+          method: "POST"
+        }).then(function (res) {
+          mailTeamFinish(res, openName + " girişi açıldı.", "Giriş açılamadı");
+        });
+        return;
+      }
+      var teamDel = e.target.closest(".mail-team-delete");
+      if (teamDel) {
+        var delName = teamDel.getAttribute("data-username") || "üye";
+        if (!confirm("«" + delName + "» hesabı silinsin mi? Giriş kalkar ve bu geri alınamaz. Gönderim geçmişi silinmez.")) return;
+        mailApi("/api/mailing/team/members/" + teamDel.getAttribute("data-id"), {
+          method: "DELETE"
+        }).then(function (res) {
+          mailTeamFinish(res, delName + " hesabı silindi. Gönderim geçmişi duruyor.", "Hesap silinemedi");
+        });
+        return;
+      }
       var tagBtn = e.target.closest("[data-mail-tag-filter]");
       if (tagBtn) {
         var tagName = tagBtn.getAttribute("data-mail-tag-filter") || "";
