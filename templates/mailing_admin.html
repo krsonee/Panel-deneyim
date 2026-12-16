@@ -6,7 +6,7 @@
   <title>Mikromail</title>
   <meta name="theme-color" content="#090D16">
   <link rel="stylesheet" href="/static/mailing_shell.css?v=20260825mm13">
-  <link rel="stylesheet" href="/static/mikromail_ui.css?v=20260825mm19">
+  <link rel="stylesheet" href="/static/mikromail_ui.css?v=20261216sb1">
   <style>
     :root { --accent: #38bdf8; --accent-soft: rgba(56,189,248,0.14); --accent-ink: #041018; }
     #module-mailing-panel { display:block !important; }
@@ -48,7 +48,7 @@
           <h1>Mikro<span>mail</span></h1>
           <p>{{ display_name }}{% if is_superadmin %} · süper admin{% elif role_label %} · {{ role_label }}{% endif %}</p>
         </div>
-        <button type="button" class="mm-sidebar-toggle" id="mm-sidebar-toggle" title="Menüyü daralt/genişlet" aria-label="Menü">☰</button>
+        <button type="button" class="mm-sidebar-toggle" id="mm-sidebar-toggle" title="Menüyü daralt/genişlet" aria-label="Menü" aria-expanded="true" aria-controls="mm-sidebar">☰</button>
       </div>
       <nav class="nav" id="mm-side-nav">
         <div class="nav-label">Mailing</div>
@@ -650,16 +650,19 @@
 
       var sidebar = document.getElementById("mm-sidebar");
       var toggle = document.getElementById("mm-sidebar-toggle");
+      function mmSyncSidebar(collapsed) {
+        if (!sidebar) return;
+        sidebar.classList.toggle("collapsed", !!collapsed);
+        document.body.classList.toggle("mm-nav-collapsed", !!collapsed);
+        if (toggle) toggle.setAttribute("aria-expanded", collapsed ? "false" : "true");
+        try { localStorage.setItem("mm_sidebar_collapsed", collapsed ? "1" : "0"); } catch (e) {}
+      }
       try {
-        if (localStorage.getItem("mm_sidebar_collapsed") === "1") {
-          sidebar?.classList.add("collapsed");
-          document.body.classList.add("mm-nav-collapsed");
-        }
+        if (localStorage.getItem("mm_sidebar_collapsed") === "1") mmSyncSidebar(true);
+        else if (toggle) toggle.setAttribute("aria-expanded", "true");
       } catch (e) {}
       toggle?.addEventListener("click", function () {
-        var on = sidebar?.classList.toggle("collapsed");
-        document.body.classList.toggle("mm-nav-collapsed", !!on);
-        try { localStorage.setItem("mm_sidebar_collapsed", on ? "1" : "0"); } catch (e) {}
+        mmSyncSidebar(!sidebar?.classList.contains("collapsed"));
       });
 
       function setHeader(title, sub) {

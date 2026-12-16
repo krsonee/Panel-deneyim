@@ -39,6 +39,15 @@ body { background: var(--bg); color: var(--text); }
 .sidebar.collapsed .sidebar-foot .mm-logout-text { opacity: 0; width: 0; overflow: hidden; white-space: nowrap; }
 .sidebar.collapsed .nav-item { justify-content: center; padding-left: 0.65rem; padding-right: 0.65rem; }
 .sidebar.collapsed .sidebar-brand h1 { font-size: 0.95rem; }
+/* Wordmark is wider than the 72px rail; hide it so the hamburger stays
+   inside the rail. overflow:hidden on .sidebar otherwise clips the button
+   and the second click never reaches it. */
+.sidebar.collapsed .sidebar-brand {
+  justify-content: center;
+  align-items: center;
+  padding: 0.85rem 0.35rem;
+}
+.sidebar.collapsed .sidebar-brand > div { display: none; }
 .main { margin-left: var(--sidebar-w); transition: margin-left 0.22s ease; }
 body.mm-nav-collapsed .main { margin-left: var(--sidebar-w-collapsed); }
 
@@ -691,10 +700,17 @@ button[hidden] {
 .mm-hide-hint { display: none !important; }
 
 @media (max-width: 860px) {
-  .sidebar {
-    transform: translateX(-100%);
+  /* The only menu button lives in the sidebar. Sliding the whole sidebar
+     off-screen (shell CSS does this under 768px) hides that button, so a
+     close cannot be undone. Keep the same rail toggle as desktop. */
+  #mm-sidebar.sidebar,
+  #mm-sidebar.sidebar.collapsed,
+  #mm-sidebar.sidebar.open,
+  #mm-sidebar.sidebar.mobile-open {
+    transform: none;
   }
-  .sidebar.mobile-open { transform: translateX(0); width: var(--sidebar-w); }
-  .main { margin-left: 0; }
-  body.mm-nav-collapsed .main { margin-left: 0; }
+  #mm-sidebar.sidebar.collapsed { width: var(--sidebar-w-collapsed); }
+  #mm-sidebar.sidebar:not(.collapsed) { width: var(--sidebar-w); }
+  .main { margin-left: var(--sidebar-w); }
+  body.mm-nav-collapsed .main { margin-left: var(--sidebar-w-collapsed); }
 }
