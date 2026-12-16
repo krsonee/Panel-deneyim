@@ -707,6 +707,9 @@ def require_superadmin(view):
 # Çatının tamamını gören roller. operator/owner eski firmalarda durur;
 # onların görünürlüğü değişmez. Yeni çağrı merkezi hesabı member veya team_admin.
 ROOF_WIDE_ROLES = frozenset({"owner", "team_admin", "admin", "operator"})
+# Üye alt paneli açabilen ve şablonu bir üyenin paneline yazabilen çatı rolleri.
+# Operatör çatıyı görür; hesap açmaz.
+ROOF_ADMIN_ROLES = frozenset({"owner", "team_admin", "admin"})
 _KNOWN_TENANT_ROLES = frozenset({"owner", "team_admin", "admin", "operator", "member"})
 _ROLE_ALIASES = {
     "ekip_yoneticisi": "team_admin",
@@ -784,6 +787,63 @@ def mail_scope() -> MailScope:
 def current_actor_user_id():
     """Şablon/kampanya üstüne yazılacak firma kullanıcısı. Süper adminde yok."""
     return mail_scope().actor_user_id
+
+
+def session_can_manage_members() -> bool:
+    """Çatı yöneticisi veya süper admin üye alt paneli açabilir."""
+    if session.get("mail_is_superadmin"):
+        return True
+    return (session.get("mail_role") or "").strip().lower() in ROOF_ADMIN_ROLES
+
+
+class OwnerUnchanged:
+    """PATCH gövdesinde owner_user_id yoksa sahip değişmez."""
+
+
+def resolve_template_owner(conn, scope: MailScope, requested, *, explicit: bool, creating: bool):
+    """Şablonun owner_user_id değeri.
+
+    Üye yalnız kendine yazar. Ekip yöneticisi ve süper admin, firmadaki bir
+    üyeyi seçerse şablon o üyenin panelinde görünür. Seçim yoksa eski davranış:
+    yazan kişinin kendi kimliği (süper adminde boş).
+    """
+    if scope.member_user_id:
+        if explicit and requested not in (None, "", 0, "0"):
+            try:
+                want = int(requested)
+            except (TypeError, ValueError):
+                raise PermissionError("Başka üyenin paneline şablon yazamazsın.")
+            if want != int(scope.member_user_id):
+                raise PermissionError("Başka üyenin paneline şablon yazamazsın.")
+        if creating:
+            return int(scope.member_user_id)
+        return OwnerUnchanged()
+
+    if not explicit or requested in (None, "", 0, "0"):
+        if creating:
+            return current_actor_user_id()
+        return OwnerUnchanged()
+
+    if not session_can_manage_members():
+        raise PermissionError("Şablonu üyeye yazmak için ekip yöneticisi gerekir.")
+    if not scope.tenant_id:
+        raise ValueError("Süper admin: üstten firma seç, sonra şablonu üyeye yaz.")
+    try:
+        uid = int(requested)
+    except (TypeError, ValueError):
+        raise ValueError("Geçersiz üye.")
+    row = fetchone(
+        conn,
+        "SELECT id, tenant_id, role, active FROM mail_tenant_users WHERE id = ?",
+        (uid,),
+    )
+    if not row or int(row["tenant_id"]) != int(scope.tenant_id):
+        raise PermissionError("Bu üye bu firmada yok.")
+    if (row["role"] or "") != "member":
+        raise ValueError("Şablon yalnız bir üye paneline yazılır.")
+    if not int(row["active"] or 0):
+        raise ValueError("Bu üye pasif.")
+    return uid
 
 
 def _as_int(val):

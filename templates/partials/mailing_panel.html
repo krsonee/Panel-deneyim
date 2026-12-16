@@ -602,6 +602,18 @@
             <div><label>Şablon adı</label><input type="text" id="mail-tpl-name" required placeholder="Hoş geldin / VIP kampanya"></div>
             <div><label>Konu satırı</label><input type="text" id="mail-tpl-subject" placeholder="Merhaba {{ '{{name}}' }}, özel fırsatın hazır"></div>
           </div>
+          <div id="mail-tpl-owner-wrap" hidden style="margin-top:0.75rem;">
+            <label for="mail-tpl-owner">Üye paneli</label>
+            <select id="mail-tpl-owner">
+              <option value="">Çatıda kalsın — üye görmez</option>
+            </select>
+            <p class="hint" style="margin:0.35rem 0 0;">Seçtiğin üye bu şablonu kendi panelinde görür. Başka üye göremez ve düzenleyemez. Süper admin önce üstten firmayı seçer.</p>
+          </div>
+          <div style="margin-top:0.75rem;">
+            <label for="mail-tpl-file">HTML dosyası yükle</label>
+            <input type="file" id="mail-tpl-file" accept=".html,.htm,text/html,.txt">
+            <p class="hint" style="margin:0.35rem 0 0;">Dosya editöre alınır. Üye seçiliyse kayıt o üyenin paneline yazılır.</p>
+          </div>
 
           <div class="mail-tpl-toolbar">
             <button type="button" class="btn btn-sm" id="mail-tpl-insert-name">{{ '{{name}}' }}</button>
@@ -662,6 +674,42 @@
           <table>
             <thead><tr><th>Tip</th><th>Ad</th><th>Konu</th><th>Sahip</th><th>Güncelleme</th><th></th></tr></thead>
             <tbody id="mail-tpl-table"><tr><td colspan="6" class="empty">Veri yok</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Ekip: çatı yöneticisi üye alt paneli açar -->
+  <div class="acc-pane" id="mail-pane-team" data-mail-pane="team" hidden>
+    <section class="card" style="margin-bottom:1rem;">
+      <div class="card-head">
+        <span class="mm-label-row" style="margin:0;">
+          Üye alt paneli
+          <span class="mm-tip" tabindex="0" data-tip="Bu hesap aynı çatıya (ör. makrocall) bağlı üye panelidir. Üye yalnız kendi şablonunu, gönderimini ve raporunu görür. Ekip yöneticisi hepsini görür.">?</span>
+        </span>
+      </div>
+      <div class="card-body">
+        <form id="mail-team-add-form" class="form-row-4">
+          <div><label>Kullanıcı adı</label><input id="mail-team-username" required placeholder="uye1" autocomplete="off"></div>
+          <div><label>Görünen ad</label><input id="mail-team-display" placeholder="opsiyonel" autocomplete="off"></div>
+          <div><label>Rol</label><input value="Üye" disabled></div>
+          <div><label>Şifre</label><input id="mail-team-password" type="password" minlength="8" required placeholder="en az 8 karakter" autocomplete="new-password"></div>
+          <div style="display:flex;align-items:flex-end;"><button type="submit" class="btn btn-primary">Üye ekle</button></div>
+        </form>
+        <p class="hint" id="mail-team-hint" style="margin-top:0.55rem;">Üye kendi kullanıcı adı ve şifresiyle bu firmanın paneline girer. Şablonunu sen Şablonlar’dan onun paneline yazabilirsin.</p>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card-head">
+        <span>Üyeler</span>
+        <button type="button" class="btn btn-sm btn-secondary" id="mail-team-refresh">Yenile</button>
+      </div>
+      <div class="table-wrap">
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Kullanıcı</th><th>Görünen ad</th><th>Rol</th><th>Durum</th></tr></thead>
+            <tbody id="mail-team-table"><tr><td colspan="4" class="empty">—</td></tr></tbody>
           </table>
         </div>
       </div>

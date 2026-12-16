@@ -967,9 +967,19 @@
     }
   }
 
+  function mailCanManageMembers() {
+    if (window.MAIL_IS_SUPERADMIN) return true;
+    var role = String(window.MAIL_ROLE || "").toLowerCase();
+    return role === "owner" || role === "team_admin" || role === "admin";
+  }
+
   function switchMailTab(name) {
     name = name || "dashboard";
-    if (!mailHas(MAIL_TAB_PERMS[name])) name = mailFirstAllowedTab();
+    if (name === "team") {
+      if (!mailCanManageMembers()) name = mailFirstAllowedTab();
+    } else if (!mailHas(MAIL_TAB_PERMS[name])) {
+      name = mailFirstAllowedTab();
+    }
     mailActiveTab = name;
     try { localStorage.setItem(MAIL_TAB_STORAGE_KEY, mailActiveTab); } catch (e) { /* ignore */ }
     document.querySelectorAll("#mail-tabs .acc-tab").forEach(function (btn) {
@@ -997,6 +1007,7 @@
       dashboard: "dashboard",
       contacts: mailContactsHubTab || "crm",
       templates: "templates",
+      team: "team",
       campaigns: "campaigns",
       ivr: "ivr",
       tx: "tx",
@@ -1024,7 +1035,11 @@
       mailLoadTags();
       mailLoadContactStats({ refresh: true });
     }
-    else if (tab === "templates") mailLoadTemplates();
+    else if (tab === "templates") {
+      mailLoadTeamMembers();
+      mailLoadTemplates();
+    }
+    else if (tab === "team") mailLoadTeamMembers();
     else if (tab === "campaigns") {
       mailLoadTags().then(mailFillCampTagSelect);
       mailLoadSelects().then(mailLoadCampaigns);
@@ -2699,6 +2714,73 @@
         mmIconBtn("mail-del-tpl btn-danger", "Sil", "trash", 'data-id="' + t.id + '"') +
         "</td></tr>";
     }).join("");
+  }
+
+  var mailTeamMembers = null;
+  var mailTeamMembersTenant = null;
+  var mailTplOwnerWanted = "";
+
+  function mailFillTplOwnerSelect(selectedId) {
+    var wrap = document.getElementById("mail-tpl-owner-wrap");
+    var sel = document.getElementById("mail-tpl-owner");
+    if (!wrap || !sel) return;
+    if (!mailCanManageMembers()) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    if (selectedId != null) mailTplOwnerWanted = String(selectedId);
+    var current = mailTplOwnerWanted || sel.value || "";
+    var html = '<option value="">Çatıda kalsın — üye görmez</option>';
+    (mailTeamMembers || []).forEach(function (u) {
+      if ((u.role || "") !== "member" || !u.active) return;
+      var who = (u.display_name || u.username || "") + (u.username ? " (" + u.username + ")" : "");
+      html += '<option value="' + u.id + '">' + esc(who) + "</option>";
+    });
+    sel.innerHTML = html;
+    if (current && sel.querySelector('option[value="' + current + '"]')) sel.value = current;
+  }
+
+  function mailRenderTeamTable(res) {
+    var tbody = document.getElementById("mail-team-table");
+    var hint = document.getElementById("mail-team-hint");
+    if (!tbody) return;
+    if (!res || !res.ok) {
+      var err = (res && res.data && res.data.error) || "Üyeler alınamadı";
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">' + esc(err) + "</td></tr>";
+      if (hint && res && res.data && res.data.error) hint.textContent = res.data.error;
+      return;
+    }
+    var rows = res.data.users || [];
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="4" class="empty">Henüz üye yok</td></tr>';
+      return;
+    }
+    tbody.innerHTML = rows.map(function (u) {
+      return "<tr><td><strong>" + esc(u.username) + "</strong></td><td>" +
+        esc(u.display_name || "—") + "</td><td>" + esc(u.role_label || "Üye") +
+        "</td><td>" + (u.active ? "Aktif" : "Pasif") + "</td></tr>";
+    }).join("");
+  }
+
+  function mailLoadTeamMembers() {
+    if (!mailCanManageMembers()) {
+      mailTeamMembers = [];
+      mailFillTplOwnerSelect();
+      return Promise.resolve([]);
+    }
+    var tid = String(window.MAIL_TENANT_ID || "");
+    if (mailTeamMembers && mailTeamMembersTenant === tid) {
+      mailFillTplOwnerSelect();
+      return Promise.resolve(mailTeamMembers);
+    }
+    return mailApi("/api/mailing/team/members").then(function (res) {
+      mailTeamMembers = (res && res.ok && res.data.users) || [];
+      mailTeamMembersTenant = tid;
+      mailFillTplOwnerSelect();
+      mailRenderTeamTable(res);
+      return mailTeamMembers;
+    });
   }
 
   function mailLoadTemplates() {
@@ -4523,6 +4605,7 @@
         document.getElementById("mail-tpl-subject").value = t.subject || "";
         document.getElementById("mail-tpl-html").value = t.html_body || "";
         document.getElementById("mail-tpl-text").value = t.text_body || "";
+        mailFillTplOwnerSelect(t.owner_user_id || "");
         setText("mail-tpl-form-title", "Şablon düzenle #" + t.id);
         setTplMode(mailTplIsHtml(t) ? "html" : "simple");
         refreshTplPreview();
@@ -4698,6 +4781,58 @@
 
     var htmlEl = document.getElementById("mail-tpl-html");
     if (htmlEl) htmlEl.addEventListener("input", debounce(refreshTplPreview, 250));
+    var tplFile = document.getElementById("mail-tpl-file");
+    if (tplFile) {
+      tplFile.addEventListener("change", function () {
+        var file = tplFile.files && tplFile.files[0];
+        if (!file) return;
+        var reader = new FileReader();
+        reader.onload = function () {
+          var text = String(reader.result || "");
+          document.getElementById("mail-tpl-html").value = text;
+          if (!document.getElementById("mail-tpl-name").value.trim()) {
+            document.getElementById("mail-tpl-name").value = (file.name || "sablon").replace(/\.(html?|txt)$/i, "");
+          }
+          setTplMode("html");
+          refreshTplPreview();
+          mailToast("HTML dosyası editöre alındı. Üyeyi seçip kaydet.");
+        };
+        reader.onerror = function () { mailToast("Dosya okunamadı"); };
+        reader.readAsText(file);
+      });
+    }
+    var teamForm = document.getElementById("mail-team-add-form");
+    if (teamForm) {
+      teamForm.addEventListener("submit", function (e) {
+        e.preventDefault();
+        var hint = document.getElementById("mail-team-hint");
+        var username = document.getElementById("mail-team-username").value.trim();
+        var password = document.getElementById("mail-team-password").value;
+        var display = document.getElementById("mail-team-display").value.trim();
+        mailApi("/api/mailing/team/members", {
+          method: "POST",
+          body: { username: username, password: password, display_name: display, role: "member" }
+        }).then(function (res) {
+          if (!res || !res.ok) {
+            var err = (res && res.data && res.data.error) || "Üye eklenemedi";
+            if (hint) hint.textContent = err;
+            mailToast(err);
+            return;
+          }
+          if (hint) hint.textContent = username + " eklendi. Giriş: firma-slug/" + username + " (ör. makrocall/" + username + "). İlk girişte şifre yenilenir.";
+          teamForm.reset();
+          mailTeamMembers = null;
+          mailTeamMembersTenant = null;
+          mailLoadTeamMembers();
+          mailToast("Üye paneli açıldı: " + username);
+        });
+      });
+    }
+    bindClick("mail-team-refresh", function () {
+      mailTeamMembers = null;
+      mailTeamMembersTenant = null;
+      mailLoadTeamMembers();
+    });
     var textEl = document.getElementById("mail-tpl-text");
     if (textEl) textEl.addEventListener("input", debounce(function () {
       if (mailTplMode === "html") refreshTplPreview();
@@ -4719,6 +4854,11 @@
           // HTML'i sunucu üretsin
           body.html_body = body.html_body || "";
         }
+        var ownerSel = document.getElementById("mail-tpl-owner");
+        var ownerWrap = document.getElementById("mail-tpl-owner-wrap");
+        if (ownerSel && ownerWrap && !ownerWrap.hidden && ownerSel.value) {
+          body.owner_user_id = Number(ownerSel.value);
+        }
         var req = id
           ? mailApi("/api/mailing/templates/" + id, { method: "PATCH", body: body })
           : mailApi("/api/mailing/templates", { method: "POST", body: body });
@@ -4727,7 +4867,12 @@
             mailToast((res && res.data && res.data.error) || "Kaydedilemedi");
             return;
           }
-          mailToast("Şablon kaydedildi");
+          var ownerName = "";
+          if (body.owner_user_id && mailTeamMembers) {
+            var own = mailTeamMembers.find(function (u) { return Number(u.id) === Number(body.owner_user_id); });
+            ownerName = own ? (own.display_name || own.username) : "";
+          }
+          mailToast(ownerName ? ("Şablon " + ownerName + " paneline yazıldı") : "Şablon kaydedildi");
           if (res.data.template) {
             document.getElementById("mail-tpl-id").value = res.data.template.id;
             document.getElementById("mail-tpl-html").value = res.data.template.html_body || "";
@@ -4742,6 +4887,7 @@
     bindClick("mail-tpl-reset", function () {
       document.getElementById("mail-tpl-id").value = "";
       document.getElementById("mail-tpl-form").reset();
+      mailFillTplOwnerSelect("");
       setText("mail-tpl-form-title", "Yeni şablon");
       setTplMode("simple");
       refreshTplPreview();
@@ -6103,6 +6249,11 @@
       mailPerms = perms || [];
     },
     refresh: function () {
+      mailLoadTab(mailActiveTab);
+    },
+    onTenantChanged: function () {
+      mailTeamMembers = null;
+      mailTeamMembersTenant = null;
       mailLoadTab(mailActiveTab);
     }
   };

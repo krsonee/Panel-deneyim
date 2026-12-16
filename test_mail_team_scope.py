@@ -339,7 +339,9 @@ def test_member_team_admin_and_superadmin_scopes():
     assert sum(row["cnt"] for row in summary["by_status"]) == 1
     page = client.get("/app")
     assert page.status_code == 200
-    assert "Üye" in page.get_data(as_text=True)
+    html = page.get_data(as_text=True)
+    assert "Üye" in html
+    assert 'data-mm-nav="team"' not in html
     with get_db() as conn:
         execute(
             conn,
@@ -372,7 +374,10 @@ def test_member_team_admin_and_superadmin_scopes():
     roof_opened = sum(client.get("/api/mailing/reports/engagement-timeline?days=7").get_json()["opens"])
     assert roof_opened == 2
     admin_page = client.get("/app")
-    assert "Ekip yöneticisi" in admin_page.get_data(as_text=True)
+    admin_html = admin_page.get_data(as_text=True)
+    assert "Ekip yöneticisi" in admin_html
+    assert 'data-mm-nav="team"' in admin_html
+    assert "Üye ekle" in admin_html
     roof_camps = {c["name"] for c in client.get("/api/mailing/reports/campaigns").get_json()["campaigns"]}
     assert "Mehmet kampanya" in roof_camps and "Başka kampanya" not in roof_camps
     labels = {s["to_email"]: s.get("actor_label") for s in client.get("/api/mailing/sends").get_json()["sends"]}
@@ -388,6 +393,183 @@ def test_member_team_admin_and_superadmin_scopes():
         json={"name": "çal", "template_id": data["tpl_b"], "auto_domain": False, "domain_id": 1},
     )
     assert denied_camp.status_code == 403, denied_camp.get_json()
+    assert client.get("/api/mailing/team/members").status_code == 403
+    blocked_role = client.post(
+        "/api/mailing/team/members",
+        json={"username": "kacak", "password": "kacak-sifre-1", "role": "member"},
+    )
+    assert blocked_role.status_code == 403, blocked_role.get_json()
+    stolen = client.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Ayşeden Mehmet",
+            "subject": "s",
+            "text_body": "hayir",
+            "owner_user_id": data["member_b"],
+        },
+    )
+    assert stolen.status_code == 403, stolen.get_json()
+
+    _login(
+        client, tenant_id=data["roof"], user_id=data["admin_id"], role="team_admin",
+        username="ekip",
+    )
+    short_pw = client.post(
+        "/api/mailing/team/members",
+        json={"username": "kisa", "password": "123", "role": "member"},
+    )
+    assert short_pw.status_code == 400, short_pw.get_json()
+    escalate = client.post(
+        "/api/mailing/team/members",
+        json={"username": "sahteadmin", "password": "sahte-sifre-1", "role": "team_admin"},
+    )
+    assert escalate.status_code == 400, escalate.get_json()
+    opened_member = client.post(
+        "/api/mailing/team/members",
+        json={"username": "altuye", "password": "alt-sifre-1", "display_name": "Alt Üye", "role": "member"},
+    )
+    assert opened_member.status_code == 201, opened_member.get_json()
+    assert opened_member.get_json()["role"] == "member"
+    again = client.post(
+        "/api/mailing/team/members",
+        json={"username": "altuye", "password": "alt-sifre-1", "role": "member"},
+    )
+    assert again.status_code == 409, again.get_json()
+    roster = client.get("/api/mailing/team/members").get_json()["users"]
+    assert {u["username"] for u in roster} >= {"ayse", "mehmet", "altuye"}
+    assert all(u["role"] == "member" for u in roster)
+    alt_id = opened_member.get_json()["user_id"]
+
+    roof_only = client.post(
+        "/api/mailing/templates",
+        json={"name": "Çatı şablonu", "subject": "s", "text_body": "cati"},
+    )
+    assert roof_only.status_code == 201, roof_only.get_json()
+    with get_db() as conn:
+        roof_row = fetchone(
+            conn, "SELECT owner_user_id, tenant_id FROM mail_templates WHERE id = ?",
+            (roof_only.get_json()["template"]["id"],),
+        )
+        assert int(roof_row["owner_user_id"]) == int(data["admin_id"])
+        assert int(roof_row["tenant_id"]) == int(data["roof"])
+    pushed = client.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Ekipten Ayşe",
+            "subject": "s",
+            "html_body": "<p>Merhaba Ayşe</p>",
+            "owner_user_id": data["member_a"],
+        },
+    )
+    assert pushed.status_code == 201, pushed.get_json()
+    pushed_id = pushed.get_json()["template"]["id"]
+    with get_db() as conn:
+        pushed_row = fetchone(
+            conn, "SELECT owner_user_id, tenant_id, html_body FROM mail_templates WHERE id = ?",
+            (pushed_id,),
+        )
+        assert int(pushed_row["owner_user_id"]) == int(data["member_a"])
+        assert int(pushed_row["tenant_id"]) == int(data["roof"])
+        assert "Merhaba Ayşe" in (pushed_row["html_body"] or "")
+    foreign = client.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Yanlış firma",
+            "subject": "s",
+            "text_body": "x",
+            "owner_user_id": data["other_user"],
+        },
+    )
+    assert foreign.status_code == 403, foreign.get_json()
+    ekip_names = {t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]}
+    assert "Ekipten Ayşe" in ekip_names and "Çatı şablonu" in ekip_names
+
+    _login(
+        client, tenant_id=data["roof"], user_id=data["operator_id"], role="operator",
+        username="eski",
+    )
+    assert client.post(
+        "/api/mailing/team/members",
+        json={"username": "opuye", "password": "opuye-sifre-1", "role": "member"},
+    ).status_code == 403
+    assert client.post(
+        "/api/mailing/templates",
+        json={"name": "Operatörden", "subject": "s", "text_body": "x", "owner_user_id": data["member_a"]},
+    ).status_code == 403
+
+    _login(
+        client, tenant_id=data["roof"], user_id=data["member_a"], role="member",
+        username="ayse",
+    )
+    ayse_now = {t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]}
+    assert "Ekipten Ayşe" in ayse_now
+    assert "Çatı şablonu" not in ayse_now
+    assert "Mehmet şablonu" not in ayse_now
+    _login(
+        client, tenant_id=data["roof"], user_id=data["member_b"], role="member",
+        username="mehmet",
+    )
+    mehmet_now = {t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]}
+    assert "Ekipten Ayşe" not in mehmet_now
+    assert client.patch(
+        f"/api/mailing/templates/{pushed_id}",
+        json={"name": "çaldım"},
+    ).status_code == 403
+
+    _login(
+        client, tenant_id=data["roof"], user_id=alt_id, role="member",
+        username="altuye",
+    )
+    assert {t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]} == set()
+
+    _login(
+        client, tenant_id=data["roof"], user_id=None, role="superadmin",
+        username="root", superadmin=True,
+    )
+    from_root = client.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Süperden Mehmet",
+            "subject": "s",
+            "text_body": "merhaba",
+            "owner_user_id": data["member_b"],
+        },
+    )
+    assert from_root.status_code == 201, from_root.get_json()
+    with get_db() as conn:
+        root_row = fetchone(
+            conn, "SELECT owner_user_id, tenant_id FROM mail_templates WHERE id = ?",
+            (from_root.get_json()["template"]["id"],),
+        )
+        assert int(root_row["owner_user_id"]) == int(data["member_b"])
+        assert int(root_row["tenant_id"]) == int(data["roof"])
+    root_member = client.post(
+        "/api/mailing/team/members",
+        json={"username": "superuye", "password": "super-sifre-1", "display_name": "Süper Üye"},
+    )
+    assert root_member.status_code == 201, root_member.get_json()
+    assert root_member.get_json()["role"] == "member"
+
+    _login(client, tenant_id=None, user_id=None, role="superadmin", username="root", superadmin=True)
+    assert client.post(
+        "/api/mailing/team/members",
+        json={"username": "bosuye", "password": "bos-sifre-11", "role": "member"},
+    ).status_code == 400
+    root_page = client.get("/app").get_data(as_text=True)
+    assert 'data-mm-nav="team"' in root_page
+
+    _login(
+        client, tenant_id=data["roof"], user_id=data["member_b"], role="member",
+        username="mehmet",
+    )
+    assert "Süperden Mehmet" in {
+        t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]
+    }
+    assert "Ekipten Ayşe" not in {
+        t["name"] for t in client.get("/api/mailing/templates").get_json()["templates"]
+    }
+    mehmet_sends = {s["to_email"] for s in client.get("/api/mailing/sends").get_json()["sends"]}
+    assert mehmet_sends == {"mehmet@ornek.test"}
 
     _login(client, tenant_id=None, user_id=None, role="superadmin", username="root", superadmin=True)
     platform_confirmed = client.get("/api/mailing/delivery-health").get_json()["success_rate"]["alibaba_confirmed_7d"]

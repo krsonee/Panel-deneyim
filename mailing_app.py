@@ -44,6 +44,7 @@ from mail_tenant import (
     normalize_slug,
     require_mail_login,
     require_superadmin,
+    ROOF_ADMIN_ROLES,
     role_label,
     reset_tenant_user_totp,
     set_data_visible_from,
@@ -696,6 +697,92 @@ def platform_delete_tenant_user(tenant_id, user_id):
         return jsonify({"error": f"Silinemedi: {exc}"}), 400
     _platform_audit("tenant_user_delete", f"tenant_id={tenant_id} user_id={user_id}")
     return jsonify({"ok": True})
+
+
+def _team_member_public(row) -> dict:
+    d = dict(row)
+    return {
+        "id": d.get("id"),
+        "tenant_id": d.get("tenant_id"),
+        "username": d.get("username") or "",
+        "display_name": d.get("display_name") or "",
+        "role": d.get("role") or "",
+        "role_label": role_label(d.get("role")),
+        "active": bool(d.get("active")),
+    }
+
+
+def _roof_manager_tenant():
+    """Ekip ekranı: çatı yöneticisi kendi firması, süper admin seçili firma."""
+    if not session.get("mail_logged_in"):
+        return None, (jsonify({"error": "Oturum gerekli."}), 401)
+    is_sa = bool(session.get("mail_is_superadmin"))
+    role = (session.get("mail_role") or "").strip().lower()
+    if not is_sa and role not in ROOF_ADMIN_ROLES:
+        return None, (jsonify({"error": "Üye hesabı açmak için ekip yöneticisi gerekir."}), 403)
+    tid = current_tenant_id()
+    if not tid:
+        return None, (jsonify({"error": "Üstten firma seç, sonra üye ekle."}), 400)
+    if not is_sa:
+        with closing(get_db()) as conn:
+            if not tenant_active(conn, int(tid)):
+                return None, (jsonify({"error": "Firma askıda."}), 403)
+    return int(tid), None
+
+
+@app.get("/api/mailing/team/members")
+@require_mail_login
+def team_list_members():
+    tid, err = _roof_manager_tenant()
+    if err:
+        return err
+    with closing(get_db()) as conn:
+        rows = list_tenant_users(conn, tid) or []
+    members = [_team_member_public(r) for r in rows if (dict(r).get("role") or "") == "member"]
+    return jsonify({"users": members, "tenant_id": tid})
+
+
+@app.post("/api/mailing/team/members")
+@require_mail_login
+def team_create_member():
+    """Çatı panelinden üye alt hesabı. Rol her zaman Üye; ekip yöneticisi buradan açılmaz."""
+    tid, err = _roof_manager_tenant()
+    if err:
+        return err
+    data = request.get_json(silent=True) or {}
+    asked = (data.get("role") or "member").strip().lower()
+    if asked not in ("", "member", "uye", "üye"):
+        return jsonify({"error": "Bu ekrandan yalnız üye hesabı açılır."}), 400
+    username = (data.get("username") or "").strip().lower()
+    password = data.get("password") or ""
+    display_name = (data.get("display_name") or "").strip()
+    if not username or not password:
+        return jsonify({"error": "Kullanıcı adı ve şifre gerekli."}), 400
+    if len(password) < 8:
+        return jsonify({"error": "Şifre en az 8 karakter olmalı."}), 400
+    try:
+        with closing(get_db()) as conn:
+            t = fetchone(conn, "SELECT id FROM mail_tenants WHERE id = ?", (tid,))
+            if not t:
+                return jsonify({"error": "Firma bulunamadı."}), 404
+            dupe = fetchone(
+                conn,
+                "SELECT id FROM mail_tenant_users WHERE tenant_id = ? AND LOWER(username) = ?",
+                (tid, username),
+            )
+            if dupe:
+                return jsonify({"error": "Bu kullanıcı adı bu firmada zaten kayıtlı."}), 409
+            uid = create_tenant_user(
+                conn, tid, username, password,
+                role="member",
+                display_name=display_name,
+            )
+            conn.commit()
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except Exception as exc:
+        return jsonify({"error": f"Oluşturulamadı: {exc}"}), 400
+    return jsonify({"ok": True, "user_id": uid, "username": username, "role": "member"}), 201
 
 
 @app.get("/api/platform/domains")
