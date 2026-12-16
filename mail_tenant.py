@@ -677,6 +677,38 @@ def current_tenant_id():
     return int(tid) if tid else None
 
 
+def _tenant_session_still_open() -> bool:
+    """Kapalı veya silinmiş üye oturumu bir sonraki istekte düşer.
+
+    Süper admin ve firma seçilmemiş oturum bu kontrole girmez.
+    Sorgu hatasında paneli kilitlememek için oturum açık kalır.
+    """
+    if session.get("mail_is_superadmin"):
+        return True
+    raw_uid = session.get("mail_user_id")
+    raw_tid = session.get("mail_tenant_id")
+    if not raw_uid or not raw_tid:
+        return True
+    try:
+        uid = int(raw_uid)
+        tid = int(raw_tid)
+    except (TypeError, ValueError):
+        return True
+    try:
+        with closing(get_db()) as conn:
+            row = fetchone(
+                conn,
+                "SELECT active FROM mail_tenant_users WHERE id = ? AND tenant_id = ?",
+                (uid, tid),
+            )
+    except Exception as exc:
+        print(f"⚠️  üye oturum kontrolü: {exc}")
+        return True
+    if not row or not int(row["active"] or 0):
+        return False
+    return True
+
+
 def require_mail_login(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
@@ -684,6 +716,13 @@ def require_mail_login(view):
             if (request.path or "").startswith("/api/"):
                 return jsonify({"error": "Oturum gerekli."}), 401
             from flask import redirect, url_for
+
+            return redirect("/login")
+        if not _tenant_session_still_open():
+            session.clear()
+            if (request.path or "").startswith("/api/"):
+                return jsonify({"error": "Bu hesabın girişi kapalı."}), 403
+            from flask import redirect
 
             return redirect("/login")
         g.mail_is_superadmin = bool(session.get("mail_is_superadmin"))
@@ -1294,6 +1333,45 @@ def delete_tenant_user(conn, tenant_id: int, user_id: int) -> None:
         conn,
         "UPDATE mail_tenant_users SET active = 0, updated_at = ? WHERE id = ? AND tenant_id = ?",
         (now, int(user_id), int(tenant_id)),
+    )
+
+
+def _require_member_account(conn, tenant_id: int, user_id: int):
+    """Ekip ekranı yalnız bu çatının üye hesabına dokunur. Yönetici ve operatör hariç."""
+    row = fetchone(
+        conn,
+        "SELECT id, role, username, active FROM mail_tenant_users WHERE id = ? AND tenant_id = ?",
+        (int(user_id), int(tenant_id)),
+    )
+    if not row:
+        raise ValueError("Üye bulunamadı.")
+    if (row["role"] or "") != "member":
+        raise PermissionError("Yalnız üye hesabı yönetilir.")
+    return row
+
+
+def set_tenant_member_password(conn, tenant_id: int, user_id: int, new_password: str, *,
+                               force_change: bool = True) -> None:
+    """Çatı yöneticisinin verdiği şifre geçicidir; üye ilk girişte yeniler."""
+    _require_member_account(conn, tenant_id, user_id)
+    set_tenant_user_password(
+        conn, tenant_id, user_id, new_password, force_change=force_change,
+    )
+
+
+def set_tenant_member_active(conn, tenant_id: int, user_id: int, active: bool) -> None:
+    """Girişi kapat (active=0) veya yeniden aç. Hesap satırı ve gönderimler durur."""
+    _require_member_account(conn, tenant_id, user_id)
+    update_tenant_user(conn, tenant_id, user_id, active=bool(active))
+
+
+def purge_tenant_member(conn, tenant_id: int, user_id: int) -> None:
+    """Üye satırını siler. mail_sends, kampanya ve şablon satırlarına dokunmaz."""
+    _require_member_account(conn, tenant_id, user_id)
+    execute(
+        conn,
+        "DELETE FROM mail_tenant_users WHERE id = ? AND tenant_id = ? AND role = 'member'",
+        (int(user_id), int(tenant_id)),
     )
 
 

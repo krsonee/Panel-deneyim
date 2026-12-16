@@ -24,6 +24,7 @@ import mailing_app  # noqa: E402
 from database import (  # noqa: E402
     ensure_mail_sends_real_status_columns,
     execute,
+    fetchall,
     fetchone,
     get_db,
     insert_returning_id,
@@ -602,3 +603,276 @@ def test_member_team_admin_and_superadmin_scopes():
     _login(client, tenant_id=None, user_id=9, role="member", username="kopuk", superadmin=False)
     assert client.get("/api/mailing/templates").status_code == 403
     assert client.get("/api/mailing/sends").status_code == 403
+
+
+def _send_history(conn):
+    rows = fetchall(
+        conn,
+        """
+        SELECT id, to_email, status, actor_user_id, tenant_id, campaign_id
+        FROM mail_sends ORDER BY id
+        """,
+    ) or []
+    return [tuple(row) for row in rows]
+
+
+def test_roof_admin_sets_password_closes_and_deletes_member():
+    """Ekip yöneticisi ve süper admin üye şifresini değiştirir, girişi kapatır, hesabı siler.
+    Üye başka üyeye dokunamaz. Silmek gönderim satırını silmez.
+    """
+    from werkzeug.security import check_password_hash
+
+    now = iso(utcnow())
+    with get_db() as conn:
+        roof = create_tenant(conn, slug="sifre", name="Şifre Çatı")
+        other = create_tenant(conn, slug="diger", name="Diğer Çatı")
+        admin_id = create_tenant_user(
+            conn, roof, "yonetici", "yonetici-sifre-1", role="team_admin", display_name="Yönetici",
+        )
+        ayse = create_tenant_user(
+            conn, roof, "ayse2", "eski-sifre-11", role="member", display_name="Ayşe",
+        )
+        mehmet = create_tenant_user(
+            conn, roof, "mehmet2", "mehmet-sifre-1", role="member", display_name="Mehmet",
+        )
+        operator_id = create_tenant_user(
+            conn, roof, "operator2", "operator-sifre-1", role="operator", display_name="Operatör",
+        )
+        ali = create_tenant_user(
+            conn, other, "ali2", "ali-sifre-111", role="member", display_name="Ali",
+        )
+        contact = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_contacts
+            (email, phone, name, tags, source, unsubscribed, notes, created_at, updated_at, tenant_id)
+            VALUES ('ayse2@ornek.test', '', 'Ayşe', '[]', 'test', 0, '', ?, ?, ?)
+            """,
+            (now, now, roof),
+        )
+        tpl = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_templates
+            (name, subject, html_body, text_body, created_at, updated_at, tenant_id, owner_user_id)
+            VALUES (?, ?, '', '', ?, ?, ?, ?)
+            """,
+            ("Ayşe2 şablonu", "a", now, now, roof, ayse),
+        )
+        camp = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_campaigns
+            (name, campaign_type, template_id, status, tag_filter, notes, created_at, updated_at, tenant_id, actor_user_id)
+            VALUES ('Ayşe2 kampanya', 'bulk', ?, 'done', '', '', ?, ?, ?, ?)
+            """,
+            (tpl, now, now, roof, ayse),
+        )
+        send_id = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at, tenant_id, actor_user_id
+            ) VALUES ('bulk', ?, ?, NULL, NULL, ?, '', 'konu', 'sent', '', '', NULL, NULL, ?, ?, ?, ?)
+            """,
+            (camp, contact, "ayse2@ornek.test", now, now, roof, ayse),
+        )
+        insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at, tenant_id, actor_user_id
+            ) VALUES ('bulk', ?, ?, NULL, NULL, ?, '', 'konu', 'sent', '', '', NULL, NULL, ?, ?, ?, ?)
+            """,
+            (camp, contact, "mehmet2@ornek.test", now, now, roof, mehmet),
+        )
+        insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at, tenant_id, actor_user_id
+            ) VALUES ('bulk', NULL, NULL, NULL, NULL, ?, '', 'konu', 'sent', '', '', NULL, NULL, ?, ?, ?, ?)
+            """,
+            ("ali2@ornek.test", now, now, other, ali),
+        )
+        conn.commit()
+        before = _send_history(conn)
+
+    app = mailing_app.app
+    app.config["TESTING"] = True
+    admin = app.test_client()
+    member = app.test_client()
+    peer = app.test_client()
+
+    def denied(client, user_id):
+        assert client.post(
+            f"/api/mailing/team/members/{user_id}/password",
+            json={"password": "yeni-sifre-11"},
+        ).status_code == 403
+        assert client.post(f"/api/mailing/team/members/{user_id}/close").status_code == 403
+        assert client.post(f"/api/mailing/team/members/{user_id}/open").status_code == 403
+        assert client.delete(f"/api/mailing/team/members/{user_id}").status_code == 403
+
+    _login(peer, tenant_id=roof, user_id=mehmet, role="member", username="mehmet2")
+    denied(peer, ayse)
+    _login(admin, tenant_id=roof, user_id=operator_id, role="operator", username="operator2")
+    denied(admin, ayse)
+    with get_db() as conn:
+        row = fetchone(conn, "SELECT password_hash, active FROM mail_tenant_users WHERE id = ?", (ayse,))
+        assert check_password_hash(row["password_hash"], "eski-sifre-11")
+        assert int(row["active"]) == 1
+        assert _send_history(conn) == before
+
+    _login(admin, tenant_id=roof, user_id=admin_id, role="team_admin", username="yonetici")
+    assert admin.post(
+        f"/api/mailing/team/members/{admin_id}/password",
+        json={"password": "yeni-sifre-11"},
+    ).status_code == 403
+    assert admin.post(f"/api/mailing/team/members/{operator_id}/close").status_code == 403
+    assert admin.delete(f"/api/mailing/team/members/{operator_id}").status_code == 403
+    assert admin.delete(f"/api/mailing/team/members/{ali}").status_code == 404
+    assert admin.post(
+        f"/api/mailing/team/members/{ayse}/password",
+        json={"password": "kisa"},
+    ).status_code == 400
+
+    changed = admin.post(
+        f"/api/mailing/team/members/{ayse}/password",
+        json={"password": "yeni-sifre-22"},
+    )
+    assert changed.status_code == 200, changed.get_json()
+    with get_db() as conn:
+        row = fetchone(
+            conn,
+            "SELECT password_hash, must_change_password FROM mail_tenant_users WHERE id = ?",
+            (ayse,),
+        )
+        assert check_password_hash(row["password_hash"], "yeni-sifre-22")
+        assert not check_password_hash(row["password_hash"], "eski-sifre-11")
+        assert int(row["must_change_password"]) == 1
+
+    fresh = app.test_client()
+    old_login = fresh.post(
+        "/api/mail-auth/login",
+        json={"username": "sifre/ayse2", "password": "eski-sifre-11"},
+    )
+    assert old_login.status_code == 401
+    new_login = fresh.post(
+        "/api/mail-auth/login",
+        json={"username": "sifre/ayse2", "password": "yeni-sifre-22"},
+    )
+    assert new_login.status_code == 200, new_login.get_json()
+    assert new_login.get_json()["step"] == "change_password"
+
+    _login(member, tenant_id=roof, user_id=ayse, role="member", username="ayse2")
+    assert member.get("/api/mailing/templates").status_code == 200
+
+    closed = admin.post(f"/api/mailing/team/members/{ayse}/close")
+    assert closed.status_code == 200, closed.get_json()
+    kicked = member.get("/api/mailing/templates")
+    assert kicked.status_code == 403, kicked.get_json()
+    assert kicked.get_json()["error"] == "Bu hesabın girişi kapalı."
+    _login(member, tenant_id=roof, user_id=ayse, role="member", username="ayse2")
+    closed_page = member.get("/app")
+    assert closed_page.status_code == 302
+    assert "/login" in (closed_page.headers.get("Location") or "")
+    blocked = app.test_client().post(
+        "/api/mail-auth/login",
+        json={"username": "sifre/ayse2", "password": "yeni-sifre-22"},
+    )
+    assert blocked.status_code == 401
+    duplicate = admin.post(
+        "/api/mailing/team/members",
+        json={"username": "ayse2", "password": "baska-sifre-1", "role": "member"},
+    )
+    assert duplicate.status_code == 409
+    roster = admin.get("/api/mailing/team/members").get_json()["users"]
+    ayse_row = next(u for u in roster if u["username"] == "ayse2")
+    assert ayse_row["active"] is False
+    with get_db() as conn:
+        assert int(fetchone(conn, "SELECT active FROM mail_tenant_users WHERE id = ?", (ayse,))["active"]) == 0
+        assert _send_history(conn) == before
+
+    opened = admin.post(f"/api/mailing/team/members/{ayse}/open")
+    assert opened.status_code == 200, opened.get_json()
+    reopened = app.test_client().post(
+        "/api/mail-auth/login",
+        json={"username": "sifre/ayse2", "password": "yeni-sifre-22"},
+    )
+    assert reopened.status_code == 200, reopened.get_json()
+    assert reopened.get_json()["step"] == "change_password"
+
+    _login(member, tenant_id=roof, user_id=ayse, role="member", username="ayse2")
+    assert member.get("/api/mailing/sends").status_code == 200
+    deleted = admin.delete(f"/api/mailing/team/members/{ayse}")
+    assert deleted.status_code == 200, deleted.get_json()
+    assert member.get("/api/mailing/sends").status_code == 403
+    gone = app.test_client().post(
+        "/api/mail-auth/login",
+        json={"username": "sifre/ayse2", "password": "yeni-sifre-22"},
+    )
+    assert gone.status_code == 401
+    with get_db() as conn:
+        assert _send_history(conn) == before
+        assert fetchone(conn, "SELECT id FROM mail_tenant_users WHERE id = ?", (ayse,)) is None
+        assert fetchone(conn, "SELECT name FROM mail_templates WHERE id = ?", (tpl,))["name"] == "Ayşe2 şablonu"
+        assert fetchone(conn, "SELECT name FROM mail_campaigns WHERE id = ?", (camp,))["name"] == "Ayşe2 kampanya"
+        send = fetchone(
+            conn,
+            "SELECT to_email, actor_user_id, status FROM mail_sends WHERE id = ?",
+            (send_id,),
+        )
+        assert send["to_email"] == "ayse2@ornek.test"
+        assert int(send["actor_user_id"]) == int(ayse)
+        assert send["status"] == "sent"
+        assert fetchone(
+            conn, "SELECT id, active FROM mail_tenant_users WHERE id = ? AND tenant_id = ?",
+            (ali, other),
+        )
+
+    left = {u["username"] for u in admin.get("/api/mailing/team/members").get_json()["users"]}
+    assert "ayse2" not in left
+    assert "mehmet2" in left
+    recreated = admin.post(
+        "/api/mailing/team/members",
+        json={"username": "ayse2", "password": "yeni-hesap-1", "display_name": "Ayşe", "role": "member"},
+    )
+    assert recreated.status_code == 201, recreated.get_json()
+    with get_db() as conn:
+        assert _send_history(conn) == before
+
+    _login(admin, tenant_id=None, user_id=None, role="superadmin", username="root", superadmin=True)
+    assert admin.post(
+        f"/api/mailing/team/members/{mehmet}/password",
+        json={"password": "super-sifre-1"},
+    ).status_code == 400
+    _login(admin, tenant_id=roof, user_id=None, role="superadmin", username="root", superadmin=True)
+    assert admin.post(
+        f"/api/mailing/team/members/{mehmet}/password",
+        json={"password": "super-sifre-1"},
+    ).status_code == 200
+    assert admin.post(f"/api/mailing/team/members/{mehmet}/close").status_code == 200
+    assert admin.delete(f"/api/mailing/team/members/{mehmet}").status_code == 200
+    with get_db() as conn:
+        assert _send_history(conn) == before
+        assert fetchone(conn, "SELECT id FROM mail_tenant_users WHERE id = ?", (mehmet,)) is None
+        assert fetchone(conn, "SELECT to_email FROM mail_sends WHERE actor_user_id = ?", (mehmet,))["to_email"] == "mehmet2@ornek.test"
+
+    page = admin.get("/app")
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    assert "İşlem" in html
+    assert "Hesabı silmek gönderim geçmişini silmez" in html
+    js = admin.get("/static/mailing.js").get_data(as_text=True)
+    assert "Şifre değiştir" in js
+    assert "Girişi kapat" in js
+    assert "Girişi aç" in js
+    assert "Hesabı sil" in js
+    assert "Gönderim geçmişi silinmez" in js
+    assert app.test_client().delete(f"/api/mailing/team/members/{ali}").status_code == 401
