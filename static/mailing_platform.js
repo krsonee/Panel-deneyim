@@ -1431,32 +1431,48 @@
     openModal("mm-tenant-del-modal");
   }
 
+  function applyActiveTenant(tid) {
+    tid = tid ? Number(tid) : null;
+    return api("/api/mail-auth/select-tenant", { method: "POST", body: { tenant_id: tid } }).then(function (res) {
+      if (!res || !res.ok) {
+        var err = (res && res.data && res.data.error) || "Firma seçilemedi";
+        if (typeof window.MakroMailing !== "undefined" && window.MakroMailing.toast) {
+          window.MakroMailing.toast(err);
+        } else {
+          alert(err);
+        }
+        return null;
+      }
+      window.MAIL_TENANT_ID = tid;
+      var sel = document.getElementById("mm-tenant-select");
+      if (sel) sel.value = tid ? String(tid) : "";
+      syncOperatorBadge(tid);
+      var hint = document.getElementById("mm-tenant-hint");
+      if (hint) {
+        var t = (window._mmTenantsCache || []).find(function (x) { return Number(x.id) === tid; });
+        hint.textContent = tid
+          ? ("Tenant #" + tid + (t ? " (" + t.slug + ")" : "") + " seçildi")
+          : "Tümü (genel) — tüm firmaların rakamları";
+      }
+      if (window.MakroMailing && window.MakroMailing.onTenantChanged) {
+        window.MakroMailing.onTenantChanged();
+      }
+      if (window.MakroMailing && window.MakroMailing.refreshImports) {
+        window.MakroMailing.refreshImports();
+      } else if (window.MakroMailing && typeof window.MakroMailing.onShow === "function") {
+        window.MakroMailing.onShow();
+      }
+      return tid;
+    });
+  }
+
   var Platform = {
     init: function () {
       if (!window.MAIL_IS_SUPERADMIN) return;
       var sel = document.getElementById("mm-tenant-select");
       if (sel) {
         sel.addEventListener("change", function () {
-          var tid = sel.value ? Number(sel.value) : null;
-          api("/api/mail-auth/select-tenant", { method: "POST", body: { tenant_id: tid } }).then(function () {
-            window.MAIL_TENANT_ID = tid;
-            syncOperatorBadge(tid);
-            var hint = document.getElementById("mm-tenant-hint");
-            if (hint) {
-              var t = (window._mmTenantsCache || []).find(function (x) { return Number(x.id) === tid; });
-              hint.textContent = tid
-                ? ("Tenant #" + tid + (t ? " (" + t.slug + ")" : "") + " seçildi")
-                : "Tümü (genel) — tüm firmaların rakamları";
-            }
-            if (window.MakroMailing && window.MakroMailing.onTenantChanged) {
-              window.MakroMailing.onTenantChanged();
-            }
-            if (window.MakroMailing && window.MakroMailing.refreshImports) {
-              window.MakroMailing.refreshImports();
-            } else if (window.MakroMailing && typeof window.MakroMailing.onShow === "function") {
-              window.MakroMailing.onShow();
-            }
-          });
+          applyActiveTenant(sel.value ? Number(sel.value) : null);
         });
       }
       document.getElementById("mm-t-panel-login")?.addEventListener("change", syncPanelLoginFields);
@@ -1716,7 +1732,10 @@
         }
         var actTenant = e.target.closest(".mm-activity-tenant");
         if (actTenant) {
-          showTenantActivity(Number(actTenant.getAttribute("data-id")));
+          var openTid = Number(actTenant.getAttribute("data-id"));
+          applyActiveTenant(openTid).then(function (tid) {
+            if (tid) showTenantActivity(openTid);
+          });
           return;
         }
         var editTenant = e.target.closest(".mm-edit-tenant");

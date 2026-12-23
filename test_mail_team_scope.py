@@ -876,3 +876,128 @@ def test_roof_admin_sets_password_closes_and_deletes_member():
     assert "Hesabı sil" in js
     assert "Gönderim geçmişi silinmez" in js
     assert app.test_client().delete(f"/api/mailing/team/members/{ali}").status_code == 401
+
+
+def test_superadmin_login_selects_firm_then_manages_member_panel():
+    """Canlı genel admin: girişte tenant yok. Firma seçilmeden üye şablonu makro'ya düşmez.
+    Firma seçilince şablon, üye açma, şifre, giriş kapatma ve silme o firmanın üyesine işler.
+    Üye başka üyenin şablonunu görmez.
+    """
+    from werkzeug.security import generate_password_hash
+
+    now = iso(utcnow())
+    with get_db() as conn:
+        if not fetchone(conn, "SELECT id FROM mail_superadmins WHERE username = ?", ("root",)):
+            execute(
+                conn,
+                """
+                INSERT INTO mail_superadmins (username, password_hash, display_name, active, created_at)
+                VALUES (?, ?, ?, 1, ?)
+                """,
+                ("root", generate_password_hash("root-sifre-1", method="pbkdf2:sha256"), "Root", now),
+            )
+        roof = create_tenant(conn, slug="cagri-admin", name="Çağrı Admin")
+        member = create_tenant_user(
+            conn, roof, "ayse3", "ayse-sifre-1", role="member", display_name="Ayşe",
+        )
+        peer = create_tenant_user(
+            conn, roof, "mehmet3", "mehmet-sifre-1", role="member", display_name="Mehmet",
+        )
+        makro = fetchone(conn, "SELECT id FROM mail_tenants WHERE slug = ?", ("makro",))
+        conn.commit()
+        makro_id = int(makro["id"]) if makro else None
+
+    app = mailing_app.app
+    app.config["TESTING"] = True
+    admin = app.test_client()
+    login = admin.post("/api/mail-auth/login", json={"username": "root", "password": "root-sifre-1"})
+    assert login.status_code == 200, login.get_json()
+    me = admin.get("/api/mail-auth/me").get_json()
+    assert me["is_superadmin"] is True
+    assert me["tenant_id"] is None
+
+    blocked_member = admin.post(
+        "/api/mailing/team/members",
+        json={"username": "fatma3", "password": "fatma-sifre-1", "role": "member"},
+    )
+    assert blocked_member.status_code == 400, blocked_member.get_json()
+    blocked_tpl = admin.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Yanlış firma",
+            "subject": "s",
+            "text_body": "x",
+            "owner_user_id": member,
+        },
+    )
+    assert blocked_tpl.status_code == 400, blocked_tpl.get_json()
+    with get_db() as conn:
+        leaked = fetchone(
+            conn, "SELECT id, tenant_id FROM mail_templates WHERE name = ?", ("Yanlış firma",)
+        )
+        assert leaked is None
+        if makro_id:
+            assert fetchone(
+                conn,
+                "SELECT id FROM mail_templates WHERE name = ? AND tenant_id = ?",
+                ("Yanlış firma", makro_id),
+            ) is None
+
+    picked = admin.post("/api/mail-auth/select-tenant", json={"tenant_id": roof})
+    assert picked.status_code == 200, picked.get_json()
+    roster = admin.get("/api/mailing/team/members")
+    assert roster.status_code == 200, roster.get_json()
+    assert {u["username"] for u in roster.get_json()["users"]} == {"ayse3", "mehmet3"}
+
+    made = admin.post(
+        "/api/mailing/team/members",
+        json={"username": "fatma3", "password": "fatma-sifre-1", "display_name": "Fatma", "role": "member"},
+    )
+    assert made.status_code == 201, made.get_json()
+    fatma = made.get_json()["user_id"]
+
+    saved = admin.post(
+        "/api/mailing/templates",
+        json={
+            "name": "Ayşe paneli",
+            "subject": "s",
+            "html_body": "<p>Merhaba Ayşe</p>",
+            "owner_user_id": member,
+        },
+    )
+    assert saved.status_code == 201, saved.get_json()
+    tpl_id = saved.get_json()["template"]["id"]
+    with get_db() as conn:
+        row = fetchone(
+            conn, "SELECT tenant_id, owner_user_id FROM mail_templates WHERE id = ?", (tpl_id,)
+        )
+        assert int(row["tenant_id"]) == int(roof)
+        assert int(row["owner_user_id"]) == int(member)
+
+    assert admin.post(
+        f"/api/mailing/team/members/{fatma}/password",
+        json={"password": "fatma-sifre-2"},
+    ).status_code == 200
+    assert admin.post(f"/api/mailing/team/members/{fatma}/close").status_code == 200
+    assert admin.post(f"/api/mailing/team/members/{fatma}/open").status_code == 200
+    assert admin.delete(f"/api/mailing/team/members/{fatma}").status_code == 200
+
+    member_client = app.test_client()
+    _login(member_client, tenant_id=roof, user_id=member, role="member", username="ayse3")
+    ayse_names = {t["name"] for t in member_client.get("/api/mailing/templates").get_json()["templates"]}
+    assert "Ayşe paneli" in ayse_names
+    peer_client = app.test_client()
+    _login(peer_client, tenant_id=roof, user_id=peer, role="member", username="mehmet3")
+    mehmet_names = {t["name"] for t in peer_client.get("/api/mailing/templates").get_json()["templates"]}
+    assert "Ayşe paneli" not in mehmet_names
+    assert peer_client.post(
+        "/api/mailing/templates",
+        json={"name": "çal", "subject": "s", "text_body": "x", "owner_user_id": member},
+    ).status_code == 403
+
+    page = admin.get("/app").get_data(as_text=True)
+    assert "Tenant Yönetimi'nden firmayı açar" in page
+    js = admin.get("/static/mailing.js").get_data(as_text=True)
+    assert "slug === \"makro\"" not in js
+    plat = admin.get("/static/mailing_platform.js").get_data(as_text=True)
+    assert "applyActiveTenant" in plat

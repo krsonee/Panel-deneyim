@@ -327,40 +327,21 @@
     return once();
   }
 
-  var _mailEnsureTenantPromise = null;
   function mailEnsureTenant() {
+    // Süper admin firmayı üstten veya Tenant Yönetimi'nden seçer.
+    // Açılışta makro'ya zorlamak, seçilen çağrı merkezi üyelerini
+    // Şablonlar ve Ekip ekranından düşürüyordu.
     if (!window.MAIL_STANDALONE || !window.MAIL_IS_SUPERADMIN) {
       return Promise.resolve(window.MAIL_TENANT_ID || null);
     }
-    if (window.MAIL_TENANT_ID) return Promise.resolve(window.MAIL_TENANT_ID);
-    if (_mailEnsureTenantPromise) return _mailEnsureTenantPromise;
-    _mailEnsureTenantPromise = fetch("/api/platform/tenants", { credentials: "same-origin" })
-      .then(function (r) { return r.json().catch(function () { return {}; }); })
-      .then(function (data) {
-        var rows = (data && data.tenants) || [];
-        var makro = rows.find(function (t) { return t.slug === "makro"; }) || rows[0];
-        if (!makro) return null;
-        return fetch("/api/mail-auth/select-tenant", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ tenant_id: Number(makro.id) })
-        }).then(function (r) {
-          if (!r.ok) return null;
-          window.MAIL_TENANT_ID = Number(makro.id);
-          var sel = document.getElementById("mm-tenant-select");
-          if (sel) sel.value = String(makro.id);
-          var hint = document.getElementById("mm-tenant-hint");
-          if (hint) hint.textContent = "Tenant #" + makro.id + " (" + makro.slug + ") seçildi";
-          return window.MAIL_TENANT_ID;
-        });
-      })
-      .catch(function () { return null; })
-      .then(function (tid) {
-        if (!window.MAIL_TENANT_ID) _mailEnsureTenantPromise = null;
-        return tid;
-      });
-    return _mailEnsureTenantPromise;
+    return Promise.resolve(window.MAIL_TENANT_ID || null);
+  }
+
+  function mailRequireSelectedTenant() {
+    if (!window.MAIL_STANDALONE || !window.MAIL_IS_SUPERADMIN) return true;
+    if (window.MAIL_TENANT_ID) return true;
+    mailToast("Üstten firma seç, sonra üye paneline işlem yap.");
+    return false;
   }
 
   var _mailToastTimer = null;
@@ -2793,6 +2774,13 @@
       mailFillTplOwnerSelect();
       return Promise.resolve([]);
     }
+    if (window.MAIL_IS_SUPERADMIN && !window.MAIL_TENANT_ID) {
+      mailTeamMembers = [];
+      mailTeamMembersTenant = "";
+      mailFillTplOwnerSelect();
+      mailRenderTeamTable({ ok: false, data: { error: "Üstten firma seç, sonra üye işlemi yap." } });
+      return Promise.resolve([]);
+    }
     var tid = String(window.MAIL_TENANT_ID || "");
     if (mailTeamMembers && mailTeamMembersTenant === tid) {
       mailFillTplOwnerSelect();
@@ -4630,6 +4618,7 @@
     document.addEventListener("click", function (e) {
       var teamPw = e.target.closest(".mail-team-password");
       if (teamPw) {
+        if (!mailRequireSelectedTenant()) return;
         var pwName = teamPw.getAttribute("data-username") || "üye";
         var pwId = teamPw.getAttribute("data-id");
         var nextPw = prompt("«" + pwName + "» için yeni şifre (en az 8 karakter):", "");
@@ -4652,6 +4641,7 @@
       }
       var teamClose = e.target.closest(".mail-team-close");
       if (teamClose) {
+        if (!mailRequireSelectedTenant()) return;
         var closeName = teamClose.getAttribute("data-username") || "üye";
         if (!confirm("«" + closeName + "» girişi kapatılsın mı? Bu hesap panele giremez. Gönderim geçmişi durur.")) return;
         mailApi("/api/mailing/team/members/" + teamClose.getAttribute("data-id") + "/close", {
@@ -4663,6 +4653,7 @@
       }
       var teamOpen = e.target.closest(".mail-team-open");
       if (teamOpen) {
+        if (!mailRequireSelectedTenant()) return;
         var openName = teamOpen.getAttribute("data-username") || "üye";
         if (!confirm("«" + openName + "» girişi tekrar açılsın mı?")) return;
         mailApi("/api/mailing/team/members/" + teamOpen.getAttribute("data-id") + "/open", {
@@ -4674,6 +4665,7 @@
       }
       var teamDel = e.target.closest(".mail-team-delete");
       if (teamDel) {
+        if (!mailRequireSelectedTenant()) return;
         var delName = teamDel.getAttribute("data-username") || "üye";
         if (!confirm("«" + delName + "» hesabı silinsin mi? Giriş kalkar ve bu geri alınamaz. Gönderim geçmişi silinmez.")) return;
         mailApi("/api/mailing/team/members/" + teamDel.getAttribute("data-id"), {
@@ -4943,6 +4935,10 @@
       teamForm.addEventListener("submit", function (e) {
         e.preventDefault();
         var hint = document.getElementById("mail-team-hint");
+        if (!mailRequireSelectedTenant()) {
+          if (hint) hint.textContent = "Üstten firma seç, sonra üye işlemi yap.";
+          return;
+        }
         var username = document.getElementById("mail-team-username").value.trim();
         var password = document.getElementById("mail-team-password").value;
         var display = document.getElementById("mail-team-display").value.trim();
@@ -4979,6 +4975,7 @@
     if (tplForm) {
       tplForm.addEventListener("submit", function (e) {
         e.preventDefault();
+        if (!mailRequireSelectedTenant()) return;
         var id = document.getElementById("mail-tpl-id").value;
         var body = {
           name: document.getElementById("mail-tpl-name").value.trim(),
