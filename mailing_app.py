@@ -1512,17 +1512,10 @@ def _mail_permission_required(*required_perms):
                 # firmaların genel toplamı + firma firma dağılım olarak render
                 # eder. Önceden burada HER superadmin GET'i sessizce makro'ya
                 # zorlanıyordu ve "Tümü" görünümüne hiçbir zaman ulaşılamıyordu.
-                # Yazma (POST/PUT/PATCH/DELETE) işlemleri hâlâ somut bir tenant
-                # gerektirir — kampanya/kontak gibi veriler sahipsiz kalmasın.
-                if tid is None and not is_read and (request.path or "").startswith("/api/mailing"):
-                    try:
-                        with closing(get_db()) as conn:
-                            makro = fetchone(conn, "SELECT id FROM mail_tenants WHERE slug = ?", ("makro",))
-                            if makro:
-                                tid = int(makro["id"])
-                                session["mail_tenant_id"] = tid
-                    except Exception:
-                        pass
+                # Yazma (POST/PUT/PATCH/DELETE) işlemleri somut bir tenant
+                # gerektirir. Firma seçilmeden yazmayı makro'ya bağlamak,
+                # süper adminin seçtiği çağrı merkezi üyesine şablon yazmasını
+                # ve Ekip işlemlerini yanlış firmaya kaydırıyordu.
                 if tid is None and not is_read:
                     if (request.path or "").startswith("/api/mailing"):
                         return jsonify({
