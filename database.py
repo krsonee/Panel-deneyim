@@ -3319,6 +3319,16 @@ def init_mailing_schema(conn):
         ensure_tenant_schema(conn)
     except Exception as exc:
         print(f"⚠️  mail tenant schema: {exc}")
+    # Raporlar KPI ve kampanya analitiği real_status okur. Bu kolon eskiden
+    # yalnız init_db() içinde ekleniyordu; Mikromail açılışı onu atlıyordu.
+    try:
+        ensure_mail_sends_real_status_columns(conn)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"⚠️  ensure_mail_sends_real_status_columns hata: {exc}")
     conn.commit()
 
 
@@ -3455,6 +3465,18 @@ def migrate_mail_campaigns_pro(conn):
 
     # ── mail_domains yeni alanlar ─────────────────────────────────────────────
     _ensure_mail_domains_new_cols(conn)
+
+    # Raporlar KPI ve kampanya analitiği real_status okur. Bu kolon eskiden
+    # yalnız init_db() içinde ekleniyordu; mailing_app yalnızca
+    # init_mailing_schema çağırdığı için Mikromail açılışında eksik kalıyordu.
+    try:
+        ensure_mail_sends_real_status_columns(conn)
+    except Exception as exc:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        print(f"⚠️  ensure_mail_sends_real_status_columns hata: {exc}")
 
 
 def _ensure_mail_smtp_configs_table(conn):
