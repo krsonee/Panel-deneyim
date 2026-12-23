@@ -62,15 +62,15 @@ def _start_bound(date_from, created_since):
     return max(bounds) if bounds else None
 
 
-def _time_clause(date_from, date_to, created_since):
+def _time_clause(date_from, date_to, created_since, column="created_at"):
     clauses = []
     params = []
     start = _start_bound(date_from, created_since)
     if start:
-        clauses.append("CAST(created_at AS TEXT) >= ?")
+        clauses.append(f"CAST({column} AS TEXT) >= ?")
         params.append(start)
     if date_to:
-        clauses.append("CAST(created_at AS TEXT) < ?")
+        clauses.append(f"CAST({column} AS TEXT) < ?")
         params.append(_next_day(date_to))
     return clauses, params
 
@@ -200,8 +200,56 @@ def team_usage_report(
             if row:
                 row[field] += int(data.get("n") or 0)
 
+    def _add_send_counts():
+        # Gönderim logu kampanya/kontak firmasına bakar; damgasız satırda
+        # mail_sends.tenant_id varsayılan 1 kalır ve actor boş olabilir.
+        # Ekip raporu aynı geçmişi saysın: kişi gönderide yoksa kampanyadan,
+        # firma kampanya veya kontaktan alınır.
+        actor_expr = "COALESCE(s.actor_user_id, c.actor_user_id)"
+        tenant_expr = (
+            "CASE"
+            " WHEN c.tenant_id IS NOT NULL THEN c.tenant_id"
+            " WHEN ct.tenant_id IS NOT NULL THEN ct.tenant_id"
+            " ELSE s.tenant_id END"
+        )
+        clauses = [
+            "s.status IN ('sent', 'simulated')",
+            f"{actor_expr} IS NOT NULL",
+            f"{tenant_expr} IS NOT NULL",
+        ]
+        params = []
+        if tenant_id:
+            clauses.append(
+                "(c.tenant_id = ? OR ct.tenant_id = ?"
+                " OR (c.tenant_id IS NULL AND ct.tenant_id IS NULL AND s.tenant_id = ?))"
+            )
+            params.extend([int(tenant_id), int(tenant_id), int(tenant_id)])
+        time_sql, time_params = _time_clause(
+            date_from, date_to, created_since, column="s.created_at",
+        )
+        clauses.extend(time_sql)
+        params.extend(time_params)
+        rows = fetchall(
+            conn,
+            f"""
+            SELECT {actor_expr} AS user_id, {tenant_expr} AS tenant_id, COUNT(*) AS n
+            FROM mail_sends s
+            LEFT JOIN mail_campaigns c ON c.id = s.campaign_id
+            LEFT JOIN mail_contacts ct ON ct.id = s.contact_id
+            WHERE {" AND ".join(clauses)}
+            GROUP BY {actor_expr}, {tenant_expr}
+            """,
+            tuple(params),
+        ) or []
+        for item in rows:
+            data = dict(item)
+            key = (_as_int(data.get("tenant_id")), _as_int(data.get("user_id")))
+            row = by_id.get(key)
+            if row:
+                row["sent"] += int(data.get("n") or 0)
+
     if by_id:
-        _add_counts("mail_sends", "status IN ('sent', 'simulated')", (), "sent")
+        _add_send_counts()
         _add_counts("mail_campaigns", "", (), "actions")
         _add_audit_counts(
             conn, by_id, candidates, _attribute, date_from, date_to, created_since,

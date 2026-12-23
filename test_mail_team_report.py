@@ -317,3 +317,239 @@ def test_team_usage_who_sees_what():
     assert "password" not in platform.get_data(as_text=True)
     firms = {r["tenant_name"] for r in all_rows["rows"]}
     assert firms == {"Çağrı Merkezi", "Başka Firma"}
+
+
+def test_supervisor_history_and_date_filter():
+    """Damgasız kampanya gönderimi ekip raporuna düşer; tarih aralığı sayıları değiştirir.
+
+    mailing_app açılışı real_status kolonunu da ekler; KPI ve kampanya
+    analitiği 500 vermez. Üye ekip raporunu görmez. Süper admin ekip
+    yetkilisinin satırını görmeye devam eder.
+    """
+    from datetime import timedelta
+
+    from database import utcnow
+
+    _prepare()
+    now = utcnow()
+    today = now.date().isoformat()
+    old_day = (now.date() - timedelta(days=20)).isoformat()
+    recent = now.isoformat()
+    old = (now - timedelta(days=20)).isoformat()
+    with get_db() as conn:
+        roof = create_tenant(conn, slug="cagri-tarih", name="Tarih Çatı")
+        other = create_tenant(conn, slug="baska-tarih", name="Tarih Diğer")
+        ekip = create_tenant_user(
+            conn, roof, "ekip", "ekip-sifre-1", role="team_admin", display_name="Ekip",
+        )
+        ayse = create_tenant_user(
+            conn, roof, "ayse", "ayse-sifre-1", role="member", display_name="Ayşe",
+        )
+        ali = create_tenant_user(
+            conn, other, "ali", "ali-sifre-11", role="member", display_name="Ali",
+        )
+        contact = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_contacts
+            (email, phone, name, tags, source, unsubscribed, notes, created_at, updated_at, tenant_id)
+            VALUES ('ayse-tarih@ornek.test', '', 'Ayşe', '[]', 'test', 0, '', ?, ?, ?)
+            """,
+            (recent, recent, roof),
+        )
+        other_contact = insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_contacts
+            (email, phone, name, tags, source, unsubscribed, notes, created_at, updated_at, tenant_id)
+            VALUES ('ali-tarih@ornek.test', '', 'Ali', '[]', 'test', 0, '', ?, ?, ?)
+            """,
+            (recent, recent, other),
+        )
+        camp_recent = _campaign(conn, roof, ayse, "Ayşe bugün", recent)
+        camp_old = _campaign(conn, roof, ayse, "Ayşe eski", old)
+        camp_ekip = _campaign(conn, roof, ekip, "Ekip bugün", recent)
+        camp_ali = _campaign(conn, other, ali, "Ali bugün", recent)
+
+        def _linked_send(campaign_id, contact_id, tenant, actor, email, created):
+            return insert_returning_id(
+                conn,
+                """
+                INSERT INTO mail_sends (
+                    channel, campaign_id, contact_id, template_id, domain_id,
+                    to_email, to_phone, subject, status, provider_msg_id, error,
+                    opened_at, clicked_at, sent_at, created_at, tenant_id, actor_user_id
+                ) VALUES ('bulk', ?, ?, NULL, NULL, ?, '', 'konu', 'sent', '', '',
+                          NULL, NULL, ?, ?, ?, ?)
+                """,
+                (campaign_id, contact_id, email, created, created, tenant, actor),
+            )
+
+        _linked_send(camp_recent, contact, roof, ayse, "ayse-bugun@ornek.test", recent)
+        _linked_send(camp_old, contact, roof, ayse, "ayse-eski@ornek.test", old)
+        _linked_send(camp_ekip, contact, roof, ekip, "ekip-bugun@ornek.test", recent)
+        _linked_send(camp_ali, other_contact, other, ali, "ali-bugun@ornek.test", recent)
+        # Üretim yolu: INSERT tenant/actor yazmaz; kolon varsayılanı tenant_id=1,
+        # actor boş kalır. Kampanya kişisi ve firması geçmişi taşır.
+        insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at
+            ) VALUES ('bulk', ?, ?, NULL, NULL, 'ayse-damgasiz@ornek.test', '', 'konu',
+                      'sent', '', '', NULL, NULL, ?, ?)
+            """,
+            (camp_recent, contact, recent, recent),
+        )
+        insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at
+            ) VALUES ('bulk', ?, ?, NULL, NULL, 'ayse-damgasiz-eski@ornek.test', '', 'konu',
+                      'sent', '', '', NULL, NULL, ?, ?)
+            """,
+            (camp_old, contact, old, old),
+        )
+        insert_returning_id(
+            conn,
+            """
+            INSERT INTO mail_sends (
+                channel, campaign_id, contact_id, template_id, domain_id,
+                to_email, to_phone, subject, status, provider_msg_id, error,
+                opened_at, clicked_at, sent_at, created_at
+            ) VALUES ('bulk', ?, ?, NULL, NULL, 'ali-damgasiz@ornek.test', '', 'konu',
+                      'sent', '', '', NULL, NULL, ?, ?)
+            """,
+            (camp_ali, other_contact, recent, recent),
+        )
+        conn.commit()
+        stamped = fetch_send_stamp(conn, "ayse-damgasiz@ornek.test")
+        assert stamped["actor_user_id"] in (None, 0)
+        assert int(stamped["tenant_id"] or 0) == 1
+
+    app = mailing_app.app
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    _login(
+        client, tenant_id=roof, user_id=ayse, role="member", username="ayse",
+    )
+    assert client.get("/api/mailing/reports/team-usage").status_code == 403
+    member_kpi = client.get(
+        "/api/mailing/reports/kpi",
+        query_string={"date_from": today, "date_to": today},
+    )
+    assert member_kpi.status_code == 200, member_kpi.get_data(as_text=True)
+    assert member_kpi.get_json()["current"]["gonderilen"] == 2
+
+    _login(
+        client, tenant_id=roof, user_id=ekip, role="team_admin", username="ekip",
+    )
+    kpi_today = client.get(
+        "/api/mailing/reports/kpi",
+        query_string={"date_from": today, "date_to": today},
+    )
+    kpi_old = client.get(
+        "/api/mailing/reports/kpi",
+        query_string={"date_from": old_day, "date_to": old_day},
+    )
+    assert kpi_today.status_code == 200, kpi_today.get_data(as_text=True)
+    assert kpi_old.status_code == 200, kpi_old.get_data(as_text=True)
+    assert kpi_today.get_json()["current"]["gonderilen"] == 3
+    assert kpi_old.get_json()["current"]["gonderilen"] == 2
+    camps_today = client.get(
+        "/api/mailing/reports/campaigns",
+        query_string={"date_from": today, "date_to": today},
+    )
+    camps_old = client.get(
+        "/api/mailing/reports/campaigns",
+        query_string={"date_from": old_day, "date_to": old_day},
+    )
+    assert camps_today.status_code == 200, camps_today.get_data(as_text=True)
+    assert camps_old.status_code == 200, camps_old.get_data(as_text=True)
+    today_names = {c["name"] for c in camps_today.get_json()["campaigns"]}
+    old_names = {c["name"] for c in camps_old.get_json()["campaigns"]}
+    assert "Ayşe bugün" in today_names and "Ayşe eski" not in today_names
+    assert "Ayşe eski" in old_names and "Ayşe bugün" not in old_names
+    assert "Ali bugün" not in today_names
+
+    sends_today = client.get(
+        "/api/mailing/sends",
+        query_string={"limit": 50, "date_from": today, "date_to": today},
+    ).get_json()
+    sends_old = client.get(
+        "/api/mailing/sends",
+        query_string={"limit": 50, "date_from": old_day, "date_to": old_day},
+    ).get_json()
+    today_emails = {s["to_email"] for s in sends_today["sends"]}
+    old_emails = {s["to_email"] for s in sends_old["sends"]}
+    assert today_emails == {
+        "ayse-bugun@ornek.test", "ekip-bugun@ornek.test", "ayse-damgasiz@ornek.test",
+    }
+    assert old_emails == {"ayse-eski@ornek.test", "ayse-damgasiz-eski@ornek.test"}
+    assert "ali-bugun@ornek.test" not in today_emails
+    assert "ali-damgasiz@ornek.test" not in today_emails
+
+    team_today = client.get(
+        "/api/mailing/reports/team-usage",
+        query_string={"date_from": today, "date_to": today},
+    )
+    team_old = client.get(
+        "/api/mailing/reports/team-usage",
+        query_string={"date_from": old_day, "date_to": old_day},
+    )
+    assert team_today.status_code == 200, team_today.get_json()
+    assert team_old.status_code == 200, team_old.get_json()
+    today_body = team_today.get_json()
+    old_body = team_old.get_json()
+    assert today_body["scope"] == "roof"
+    assert today_body["include_supervisors"] is False
+    assert {r["username"] for r in today_body["rows"]} == {"ayse"}
+    assert _index(today_body)[("Tarih Çatı", "ayse")]["sent"] == 2
+    assert today_body["totals"]["sent"] == 2
+    assert _index(old_body)[("Tarih Çatı", "ayse")]["sent"] == 2
+    assert old_body["totals"]["sent"] == 2
+    assert today_body["totals"]["sent"] != 0
+    body = team_today.get_data(as_text=True)
+    assert "Tarih Diğer" not in body
+    assert '"username": "ekip"' not in body
+    assert '"username": "ali"' not in body
+
+    _login(
+        client, tenant_id=None, user_id=None, role="superadmin",
+        username="root", superadmin=True,
+    )
+    platform_today = client.get(
+        "/api/mailing/reports/team-usage",
+        query_string={"date_from": today, "date_to": today},
+    ).get_json()
+    platform_old = client.get(
+        "/api/mailing/reports/team-usage",
+        query_string={"date_from": old_day, "date_to": old_day},
+    ).get_json()
+    seen_today = _index(platform_today)
+    seen_old = _index(platform_old)
+    assert seen_today[("Tarih Çatı", "ayse")]["sent"] == 2
+    assert seen_today[("Tarih Çatı", "ekip")]["sent"] == 1
+    assert seen_today[("Tarih Diğer", "ali")]["sent"] == 2
+    assert seen_old[("Tarih Çatı", "ayse")]["sent"] == 2
+    assert seen_old[("Tarih Çatı", "ekip")]["sent"] == 0
+    assert seen_old[("Tarih Diğer", "ali")]["sent"] == 0
+    assert platform_today["include_supervisors"] is True
+    assert camp_ekip
+
+
+def fetch_send_stamp(conn, email):
+    from database import fetchone
+
+    row = fetchone(
+        conn,
+        "SELECT tenant_id, actor_user_id FROM mail_sends WHERE to_email = ?",
+        (email,),
+    )
+    return dict(row)
